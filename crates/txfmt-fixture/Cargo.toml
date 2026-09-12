@@ -1,0 +1,18 @@
+[package]
+name = "tool-txfmt-fixture"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tool-types.workspace = true
+tool-txfmt.workspace = true
+
+[dev-dependencies]
+tool-fees.workspace = true
+tool-signer.workspace = true
+tool-errors.workspace = true

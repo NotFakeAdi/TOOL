@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+# internal
+tool-types = { path = "crates/types" }
+tool-errors = { path = "crates/errors" }
+tool-config = { path = "crates/config" }
+tool-bus = { path = "crates/bus" }
+tool-fees = { path = "crates/fees" }
+tool-txfmt = { path = "crates/txfmt" }
+tool-txfmt-fixture = { path = "crates/txfmt-fixture" }
+tool-execution = { path = "crates/execution" }
+tool-ingest = { path = "crates/ingest" }
+tool-journal = { path = "crates/journal" }
+tool-strategy = { path = "crates/strategy" }
+tool-risk = { path = "crates/risk" }
+tool-signer = { path = "crates/signer" }
+tool-testkit = { path = "crates/testkit" }
+
+# external
+blake3 = "1"
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
+toml = "0.9"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,15 @@
+[package]
+name = "tool-execution"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tool-types.workspace = true
+tool-errors.workspace = true
+tool-txfmt.workspace = true
+thiserror.workspace = true
