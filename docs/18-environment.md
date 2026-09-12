@@ -1,14 +1,14 @@
-# Environment decisions (resolved before Phase 0)
+# Environment decisions
 
-The three open decisions from the architecture review, now settled. Status is
-recorded honestly: one is done, one is blocked on an action only you can take,
-one is a deliberate deferral.
+The three open decisions from the architecture review, all settled. Updated
+2026-09-12 after Phase 0: the development environment is installed and
+working, and the numbers below are measured rather than expected.
 
 | # | Decision | Status |
 |---|---|---|
-| 1 | WSL2 / Linux development environment | **Blocked — needs an elevated command and a reboot from you** |
+| 1 | WSL2 / Linux development environment | **Installed and operational** (2026-09-12) |
 | 2 | Dedicated repository outside OneDrive | **Done and verified** |
-| 3 | Defer paid Yellowstone provider | **Adopted**, with the interface kept production-ready |
+| 3 | Defer paid Yellowstone provider | **Adopted and approved**, with the interface built to production standard in Phase 1 |
 
 ---
 
@@ -20,35 +20,43 @@ the server" problems, and `solana-test-validator` and LiteSVM are both
 Linux-first (⚠️ their Windows support was never verified, and now does not
 need to be).
 
-### Verified prerequisites (2026-09-12)
+### As installed and verified (2026-09-12)
 
-| Check | Result |
+WSL2 was installed by the operator with `wsl --install -d Ubuntu-24.04`
+(elevation and a reboot are required, so this session could not do it). The
+toolchain was then installed from this session and every version below was
+read from the running environment.
+
+| Component | Version |
 |---|---|
-| Windows build | 26200 — well above the WSL2 requirement |
-| `VirtualizationFirmwareEnabled` | True |
-| `HypervisorPresent` | True |
-| WSL installed | **No** |
-| Session running as admin | **No** |
+| Ubuntu (WSL2) | 24.04.4 LTS (Noble Numbat) |
+| Kernel | 6.18.33.2-microsoft-standard-WSL2 |
+| Linux user | `breezesk`, home on ext4 |
+| rustc / cargo | 1.98.1 (48a229cea / 797e8a9bc) |
+| rustfmt / clippy | 1.9.0-stable / 0.1.98 |
+| Toolchain | `stable-x86_64-unknown-linux-gnu` |
+| gcc / GNU ld | 13.3.0 / 2.42 |
+| pkg-config / OpenSSL dev | 1.8.1 / 3.0.13 |
+| git (WSL) | 2.43.0 |
+| Windows host | 11 build 26200, Ryzen 5 7600X, 12 threads, 31 GB RAM |
 
-### What you need to run
+Installed with: `build-essential pkg-config libssl-dev git curl` plus
+`rustup` (default profile). **Not installed, because nothing needs them yet**:
+`clang`, `cmake`, `node`, Solana CLI. `protoc` is not needed at all —
+`yellowstone-grpc-proto` vendors it ✅.
 
-WSL installation requires elevation and a reboot, neither of which this
-session can do. In an **Administrator** PowerShell:
+Measured on this environment (Phase 0): clean debug build of the workspace and
+all targets **9.06 s**; full test suite **0.64 s**.
 
-```powershell
-wsl --install -d Ubuntu-24.04
-```
+### Running cargo from an agent session
 
-Reboot when it asks, then open Ubuntu once to create your Linux user.
+Cargo must be invoked inside WSL. Two traps, both hit during Phase 0:
 
-### What I will run after that, inside WSL
-
-```bash
-sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev git curl
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-```
-
-No `protoc` needed — `yellowstone-grpc-proto` vendors it ✅.
+1. Git Bash rewrites `/mnt/...` arguments into Windows paths. Set
+   `MSYS_NO_PATHCONV=1`.
+2. Nested quoting in `wsl.exe -- bash -c '...'` gets mangled and can produce
+   *silently empty* output that looks like a missing toolchain. Put the
+   commands in a script file and run `wsl.exe -- bash /mnt/c/.../script.sh`.
 
 ### The cross-filesystem trade-off (decided, with a revisit trigger)
 
@@ -84,13 +92,48 @@ on Windows, and production parity is lost.
 | Verified | Remote intact after the move, working tree clean, commit present |
 
 **Why it mattered.** OneDrive would have tried to sync a Rust `target/`
-directory in the tens of gigabytes, rewritten on every build, on a disk with
-35 GB free — and can lock files mid-build. The `.gitignore` already excludes
-`target/`, `node_modules/`, `.env*`, `*.key`, `*.keystore`, `id*.json` and
-`wallets/`, so a keypair cannot be committed by accident.
+directory in the tens of gigabytes, rewritten on every build — and can lock
+files mid-build. The `.gitignore` already excludes `target/`,
+`node_modules/`, `.env*`, `*.key`, `*.keystore`, `id*.json` and `wallets/`, so
+a keypair cannot be committed by accident.
 
 `breezesk` is untouched and remains your personal site repo, still holding its
 uncommitted reset.
+
+### 2.1 Storage ceiling: 26 GB, not 952 GB
+
+**The free-space number WSL reports is misleading and must not be planned
+against.** Inside WSL, `df` shows roughly 952 GB free on `/`. That filesystem
+lives in a **sparse virtual disk backed by `C:`**, which has about **26 GB**
+free. The real ceiling is the Windows host's free space, and it is shared with
+everything else on the machine.
+
+| What `df` says inside WSL | What is actually available |
+|---|---|
+| ext4 `/` — 1007 GB total, ~952 GB free | Bounded by `C:` free space: **~26 GB** |
+
+Measured consumption so far: the Phase 0 build directory is **735 MB**. That
+leaves plenty of headroom for building, but not for the workloads that come
+later:
+
+- **Replay fixtures.** Recorded mainnet streams are the largest artefact this
+  project will produce. A busy market feed is measured in GB per hour, so a
+  fixture corpus must be curated — specific scenarios, trimmed — rather than
+  accumulated. Phase 1's recorder therefore writes bounded, named fixtures
+  instead of continuous capture.
+- **Indexing / Postgres.** When the ledger and intel arrive (Phases 4 and 7),
+  the database and its WAL grow continuously.
+- **Solana program dumps** for LiteSVM (Phase 2) are tens of MB each.
+
+**No architecture change is required yet.** What changes is the planning
+assumption: before Phase 1 recording begins in volume, and certainly before
+Phase 4, either free space on `C:`, add a disk, or put fixtures and the
+database on separate storage. The WSL virtual disk also does not shrink when
+files are deleted without an explicit compaction, so reclaiming space takes a
+deliberate step.
+
+This is recorded as a known limitation in the Phase 1 report rather than left
+as an assumption.
 
 ---
 
@@ -137,6 +180,13 @@ sniping and arbitrage do not.
 | Repository outside OneDrive, pushed, private | ✅ done |
 | `.gitignore` protecting keys and build output | ✅ done |
 | Environment decisions documented | ✅ this file |
-| WSL2 installed | ❌ **needs your elevated `wsl --install -d Ubuntu-24.04` + reboot** |
-| Rust toolchain | ❌ blocked on WSL2 |
-| Phase 0 started | ❌ not started |
+| WSL2 installed and operational | ✅ done (§1) |
+| Rust toolchain | ✅ 1.98.1 in WSL |
+| Phase 0 | ✅ complete and approved — `8ff2d1e`, report at [phases/00-foundations.md](phases/00-foundations.md) |
+| CI executed for real | ✅ run 34691510124 on `06df00c`, success |
+| Storage ceiling understood | ✅ §2.1 — 26 GB on the host, not the 952 GB WSL reports |
+
+Deferrals approved by the operator on 2026-09-12: TypeScript tooling waits
+until the API/dashboard exists (no empty toolchain), `DataSource::next`
+becomes async in Phase 1 as an ingest-internal change, and the paid
+Yellowstone provider stays deferred while the interface is built in full.

@@ -138,7 +138,7 @@ Criteria are quoted from [../13-plan.md](../13-plan.md) Phase 0.
 
 | # | Criterion | Status | Evidence |
 |---|---|---|---|
-| 1 | Standard gate passes in WSL **and in CI** | **Partially met** | WSL: all six commands exit 0 (§3). **CI has never run** — `.github/workflows/ci.yml` is committed but no push has triggered it. Unproven until it does. |
+| 1 | Standard gate passes in WSL **and in CI** | **Met** (CI verified after this report was first written — see §9) | WSL: all six commands exit 0 (§3). CI: run [34691510124](https://github.com/NotFakeAdi/TOOL/actions/runs/34691510124) on `06df00c`, conclusion **success**, 1m26s, all 10 steps green. |
 | 2 | Dependency-rule check fails on a deliberate forbidden edge, passes when removed; the check is itself tested | **Met** | Live negative control (§3): exit 1 then exit 0, manifest byte-identical. 15 `xtask` unit tests including direct edge, transitive path, dev-dependency exemption, cycle safety, and test-only crate misuse. |
 | 3 | `Amount` property tests; no `f64` anywhere in `types` | **Met** | 14 `tool-types` tests including 5 proptest properties (add/sub round trip, commutativity, `mul_bps` identity and monotonicity, no panics on random lamport ops). `f64`/`f32` banned in `crates/types/` by `xtask check-greps`. |
 | 4 | TypeScript 7 lint path resolved | **Not met — deferred** | No TypeScript exists in Phase 0. Your scope list for this phase contained no TS or npm work, and installing Node to lint an empty workspace would be an unnecessary dependency. Moves to Phase 8; flagged for your approval. |
@@ -150,8 +150,7 @@ Criteria are quoted from [../13-plan.md](../13-plan.md) Phase 0.
 | 10 | Fee handling format-agnostic; a fixture format is selectable without editing `strategy`, `risk`, `signer` or execution interfaces | **Met** | `tool-txfmt-fixture` implements a message-level-fee format outside the core crates. 5 tests show the **unmodified** `TieredFeePolicy` plans for it, the cap still binds, and the **unmodified** `SignerPolicy` revalidates and still enforces the fee cap. `xtask` confines compute-unit vocabulary to `crates/txfmt/`. `tool-risk` has no dependency on `txfmt` or `fees` at all. |
 | 11 | Phase 0 report with the exact commit SHA and verbatim test output | **Met** | This document. |
 
-**Summary: 9 met, 1 partially met (CI unobserved), 1 not met (TypeScript,
-deferred with reason).**
+**Summary: 10 met, 1 not met (TypeScript, deferred with operator approval).**
 
 ---
 
@@ -194,7 +193,7 @@ ingest crate.
 and are tested in isolation; no code yet runs the hot path end to end. Phase 1
 starts that.
 
-**CI has never executed.** The workflow is committed and unproven.
+~~**CI has never executed.**~~ Resolved: see §9.
 
 **The bus is in-process only.** No NATS implementation exists.
 
@@ -346,3 +345,44 @@ untouched by me, and you have not said whether the reset was deliberate.
 
 Technical prerequisites already in place: workspace, boundaries, CI
 definition, certainty model, replay source and fixture format.
+
+---
+
+## 9. CI verification note (added 2026-09-12, after the report was written)
+
+Acceptance criterion 1 required the gate to pass in CI, and when this report
+was first written the workflow had never executed. It has now run.
+
+| Field | Value |
+|---|---|
+| Run | [34691510124](https://github.com/NotFakeAdi/TOOL/actions/runs/34691510124) |
+| Commit | `06df00c75cd822af20bb1a8fa1721290c04f2a37` |
+| Trigger | push to `main` |
+| Conclusion | **success** |
+| Duration | 1m26s |
+| Runner | `ubuntu-24.04` (GitHub-hosted) |
+
+All ten steps passed: Set up job, checkout, Install Rust, Cache cargo,
+**Formatting**, **Clippy**, **Tests**, **Doc tests**, **Architecture rules**,
+**Docs build**.
+
+Output from the architecture step, on a clean machine that is not this
+developer box:
+
+```
+xtask: dependency rules ok (38 internal edges checked)
+xtask: vocabulary rules ok (35 files scanned)
+xtask: all architectural checks passed
+```
+
+This also settles the second half of criterion 5: the workspace builds and
+tests from the committed `Cargo.lock` on a machine other than this one.
+
+One non-blocking annotation: GitHub warns that `actions/checkout@v4` and
+`actions/cache@v4` target Node.js 20, which is deprecated on their runners and
+was forced to Node 24. It did not affect the result; the action versions will
+be bumped when convenient.
+
+**Criterion 1 is therefore met, and the phase is no longer partial.** The only
+outstanding criterion is 4 (TypeScript), deferred with operator approval on
+2026-09-12 until the API and dashboard exist.
