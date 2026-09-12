@@ -12,9 +12,9 @@
 use std::sync::Arc;
 
 use tool_chain_state::{AccountRecord, ChainState};
+use tool_ingest::IngestEvent;
 use tool_ingest::fanout::{Fanout, Lane};
 use tool_ingest::yellowstone::{Decoded, normalize};
-use tool_ingest::IngestEvent;
 use tool_metrics::{Metrics, Stage};
 use tool_types::{Certainty, Slot};
 use yellowstone_grpc_proto::geyser::{
@@ -108,7 +108,10 @@ async fn main() {
     println!("delivered to market lane: {delivered}");
     println!("accounts cached: {}", state.snapshot().len());
     println!();
-    println!("{:<12} {:>8} {:>10} {:>10} {:>10} {:>12}", "stage", "count", "p50 ns", "p90 ns", "p99 ns", "max ns");
+    println!(
+        "{:<12} {:>8} {:>10} {:>10} {:>10} {:>12}",
+        "stage", "count", "p50 ns", "p90 ns", "p99 ns", "max ns"
+    );
     for snapshot in metrics.snapshots() {
         println!(
             "{:<12} {:>8} {:>10} {:>10} {:>10} {:>12}",

@@ -240,7 +240,10 @@ pub fn build_request(config: &YellowstoneConfig, from_slot: Option<u64>) -> Subs
 /// Boxing it would trade a 248-byte stack move for a heap allocation on every
 /// single ingested event, which is the wrong side of that trade for a hot
 /// path. The size is deliberate.
-#[allow(clippy::large_enum_variant, reason = "boxing would allocate per event on the ingest path")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "boxing would allocate per event on the ingest path"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decoded {
     /// A normalized event.
