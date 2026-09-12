@@ -1,0 +1,24 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Node
+node_modules/
+.next/
+dist/
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+*.keystore
+keystore/
+*.key
+id*.json
+wallets/
+
+# Local
+.DS_Store
+Thumbs.db
+*.log
+fixtures/raw/

@@ -1,0 +1,384 @@
+# Decision log
+
+Every architectural decision, why it was chosen, and what was rejected.
+Format: decision → rationale → rejected alternatives → how we would know it
+was wrong.
+
+Facts marked ✅ were verified against current documentation on 2026-09-11/12;
+sources are listed in [03-providers-and-infra.md](03-providers-and-infra.md).
+⚠️ marks something still unverified.
+
+---
+
+## ADR-001 — Rust for the execution path, TypeScript for API and dashboard
+
+**Decision.** Ingest, adapters, strategies, pipeline, signer, risk and ledger
+are Rust. API and dashboard are TypeScript.
+
+**Why.** The execution path has a hard latency budget and runs for days at a
+time; predictable memory behaviour and no GC pauses matter more than iteration
+speed. Account decoding is byte-layout work Rust does without a serialization
+layer. The dashboard is a UI problem where the ecosystem is TypeScript, and
+the repo already has Next.js 16.
+
+**Rejected.**
+- *All TypeScript.* GC pauses land inside a decision window; web3.js decode
+  paths allocate heavily; no zero-copy account decoding.
+- *All Rust including the UI.* Slower UI iteration for no execution benefit.
+- *Go.* Viable, but Yellowstone, Jito and the Solana SDK are Rust-first, and
+  GC pauses remain.
+
+**Wrong if.** Measured p99 decision latency is dominated by network time to
+the point where language choice is irrelevant — the Rust hot path still
+stands, but later components can be written in whatever is fastest to build.
+
+---
+
+## ADR-002 — Hot path in one process; everything else as separate services
+
+**Decision.** `engine` contains ingest, chain-state, adapters, strategies,
+pipeline, risk, signer, submit and confirm, in-process. `ledger`, `intel`,
+`api` and `dashboard` are separate processes over NATS and Postgres.
+
+**Why.** The requirement is independently testable modules with strict
+interfaces, which is a source-level property, not a deployment property. A
+network hop between feed and strategy, or strategy and signer, adds delay to
+the exact path that must be fastest and introduces partial-failure modes (half
+a trade decided) with no upside. Ledger, intel and API failures must never
+stop trading, so those are isolated as processes.
+
+**Rejected.**
+- *A service per module.* Every hop costs latency and adds an ordering
+  problem. A distributed handshake between a "risk service" and a "signing
+  service" makes double execution more likely, not less.
+- *One process for everything including the UI.* A dashboard bug or dependency
+  upgrade takes the engine down with it.
+
+**Wrong if.** One engine process cannot keep up with event volume. The answer
+is then partitioning by wallet/strategy across engine instances, not splitting
+the hot path.
+
+---
+
+## ADR-003 — Crates plus traits as the module boundary, with enforced dependency rules
+
+**Decision.** One crate per component, interfaces as traits, and a CI check
+over `cargo metadata` that fails the build when a forbidden edge appears, such
+as `strategy` depending on `signer`.
+
+**Why.** "No strategy bypasses the pipeline" must be mechanically true. If
+`strategy` cannot depend on `signer` or `submit`, no strategy can reach a key
+or the network, and keeping it that way costs no review attention.
+
+**Rejected.**
+- *Module separation inside one crate.* Nothing stops an import.
+- *Separate repositories.* Version churn and cross-repo refactors for a
+  single-operator system.
+- *Dynamically loaded strategy plugins.* Unstable Rust ABI, and a plugin runs
+  with full process privileges, including memory access to keys.
+
+---
+
+## ADR-004 — Yellowstone gRPC as the primary feed, behind a `DataSource` trait
+
+**Decision.** `DataSource` has four implementations: `YellowstoneSource`
+(production), `RpcWsSource` (free fallback, dev and paper only),
+`ReplaySource` (recorded fixtures), and later `ShredStreamSource`.
+
+**Why.** Yellowstone provides filtered account, transaction and block-meta
+streams carrying slot and `write_version` ✅, which is what correct ordering
+and low latency both require. The trait exists because the provider is the
+most likely thing to change, and because tests must run with no network.
+
+**Rejected.**
+- *RPC websockets as the primary feed.* Public endpoints are documented as not
+  for production, with 100 requests per 10s per IP ✅; subscriptions arrive
+  later and carry less data.
+- *Our own validator with a Geyser plugin.* Best fidelity and latency, but a
+  full-time operational commitment and hardware cost far above a subscription.
+- *ShredStream first.* Lower latency, but it needs an approved pubkey ⚠️,
+  delivers shreds that must be reconstructed, and carries no account state.
+  Worth adding after the pipeline is proven.
+- *Third-party "new token" webhooks.* Higher latency, opaque coverage, and we
+  would be trading on someone else's filtering decisions.
+
+---
+
+## ADR-005 — Our own thin Jito client over the documented JSON-RPC
+
+**Decision.** Implement `sendBundle`, `getBundleStatuses`,
+`getInflightBundleStatuses`, `getTipAccounts` and `sendTransaction` directly
+against the block engine's documented HTTP JSON-RPC endpoints ✅.
+
+**Why.** The surface is five methods. `jito-sdk-rust` last shipped 2025-06-21
+✅ and would pin transitive Solana crate versions against ours.
+
+**Rejected.**
+- *`jito-sdk-rust`.* Stale; a `solana-*` version conflict is likely and we
+  would end up forking it.
+- *The gRPC searcher API.* Auth key management for capabilities we do not need
+  yet; JSON-RPC requires no auth at the default rate limit ✅.
+
+---
+
+## ADR-006 — The Jito tip goes inside the trading transaction
+
+**Decision.** The tip transfer is an instruction in the same transaction as the
+swap, not a separate bundle transaction, and the tip account never goes in an
+address lookup table ✅.
+
+**Why.** Jito documents integrating tip instructions within the main
+transaction with post-transaction checks ✅. A standalone tip transaction can
+land alone if a block is uncled, paying for nothing.
+
+**Rejected.**
+- *Separate tip transaction.* Simpler to build, pays tips for trades that did
+  not happen.
+- *Priority fee only, no tip.* Gives up bundle atomicity and revert protection
+  ✅, which is what makes a failed arbitrage attempt free.
+
+---
+
+## ADR-007 — Deterministic intent ids and a write-ahead journal fsynced before signing
+
+**Decision.** `intent_id = hash(strategy_id, trigger_id, leg)`. The journal
+entry is written and fsynced **before** the signer is called, then shipped to
+Postgres asynchronously.
+
+**Why.** Two independent duplicate-execution risks: the same trigger arriving
+twice after a stream reconnect, and a crash between signing and recording.
+Deterministic ids kill the first. A durable pre-signing record kills the
+second, because recovery can ask "did I sign something I never recorded?" and
+answer no.
+
+**Rejected.**
+- *Postgres as the only journal.* A database round trip inside the signing
+  path, and trading stops whenever the database blips.
+- *Record after signing.* The crash window loses a live transaction that may
+  still land — the worst case for both accounting and risk.
+- *No journal, in-memory state only.* A restart can re-send.
+
+---
+
+## ADR-008 — Never re-sign before provable expiry; in-flight attempts hold reservations
+
+**Decision.** A new signature for an intent is created only once the previous
+attempt is past its `lastValidBlockHeight`. Until an attempt resolves it
+reserves worst-case exposure against every risk limit.
+
+**Why.** Solana's documentation is explicit that before re-signing you must
+ensure the original blockhash has expired, or both transactions can be
+accepted ✅. Rebroadcasting the same signed bytes is the supported retry ✅.
+Reservations mean that if a second concurrent attempt is ever allowed, risk has
+already sized for both landing.
+
+**Rejected.**
+- *Re-sign with a fresh blockhash on timeout.* The classic double-fill bug.
+- *Durable nonces everywhere.* Removes expiry, but adds a nonce account per
+  concurrent attempt, a serialization point per wallet, and an extra
+  instruction. Kept as an option for treasury operations, where latency does
+  not matter ⚠️ (nonce semantics to be verified before use).
+
+---
+
+## ADR-009 — Blockhashes taken at `confirmed`
+
+**Decision.** The blockhash service tracks `confirmed` block meta, not
+`processed`.
+
+**Why.** A `processed` blockhash can belong to a losing fork, and the
+transaction then never lands ✅. `confirmed` costs a little of the 150-block
+window ✅ and removes that failure mode.
+
+**Rejected.** *`processed`* (fork risk). *`finalized`* (burns most of the
+validity window for nothing).
+
+---
+
+## ADR-010 — Two validation modes, chosen per strategy and recorded per attempt
+
+**Decision.** Stage 2 runs either RPC `simulateTransaction` or local validation
+(adapter math over cached state; LiteSVM for complex routes). The mode is
+configuration, and every attempt records which mode it used.
+
+**Why.** Simulation is a network round trip and cannot fit a sniper's budget,
+but "never simulate" is unsafe for everything slower. Making the choice
+explicit and recorded puts the trade-off in the data instead of hiding it in
+code. On-chain `min_out` / `max_in` guards ✅ mean an unsimulated transaction
+still cannot fill at an unacceptable price.
+
+**Rejected.**
+- *Always simulate.* Removes the sniper's reason to exist.
+- *Never simulate.* Loses compute-unit measurement and pre-flight error
+  detection for strategies that can afford them.
+
+---
+
+## ADR-011 — Postgres as system of record; no Redis initially
+
+**Decision.** Postgres for durable state. Hot state lives in process. No cache
+tier at the start.
+
+**Why.** The data that must be fast — pool state, balances, in-flight attempts
+— is owned by the engine and already in memory. A network cache would be
+slower than the thing it caches. Postgres gives the ledger the transactional
+guarantees it needs.
+
+**Rejected.**
+- *Redis for hot state.* A hop, plus a second source of truth for state that
+  must not diverge.
+- *SQLite.* Fine for one process, awkward with several writers.
+- *ClickHouse or Timescale now.* Deferred until analytics volume justifies it;
+  the event model keeps the door open.
+
+---
+
+## ADR-012 — NATS JetStream as the event bus
+
+**Decision.** JetStream subjects carry market events, attempts, fills and
+control commands between processes, with durable consumers for ledger and
+intel.
+
+**Why.** Single binary, no heavyweight dependency, durable replay for consumers
+that fall behind, and subject wildcards that match the event model.
+
+**Rejected.**
+- *Kafka.* Operationally heavy for one operator.
+- *Redis streams.* Weaker delivery guarantees for the ledger.
+- *Postgres LISTEN/NOTIFY or polling.* Couples every consumer to the database
+  and loses replay.
+
+---
+
+## ADR-013 — A separate TypeScript API service, not Next.js route handlers
+
+**Decision.** `services/api` (Fastify) owns auth, read models, control commands
+and the live SSE stream. The dashboard talks only to it.
+
+**Why.** Next's own documentation warns that route handlers deployed as
+functions cannot hold WebSockets and may be terminated when long-running ✅.
+The control plane also needs to deploy and be tested independently of UI
+changes, and to stay available when a UI build is broken.
+
+**Rejected.**
+- *Next route handlers.* Couples control-plane availability to UI deploys.
+- *A Rust API.* The engine would then serve UI traffic, the exact coupling
+  ADR-002 avoids.
+- *Dashboard reading Postgres directly.* Two places to enforce authorization.
+
+---
+
+## ADR-014 — Keys only in the engine, encrypted at rest, policy enforced at signing
+
+**Decision.** An encrypted keystore, decrypted at engine startup into zeroizing
+memory, behind a `Signer` trait that enforces policy independently of the risk
+engine. No key material in API, dashboard, database, logs or environment
+variables.
+
+**Why.** Defence in depth: a risk-engine bug or a compromised dashboard must
+not be able to move funds. The signer re-checks the final message against the
+approved plan, so even a pipeline bug cannot sign something unapproved.
+
+**Rejected.**
+- *Keys in environment variables.* Visible in process listings, captured by
+  crash handlers, copied into container configs.
+- *Keys in the database.* Makes a read-only database compromise fatal.
+- *External KMS or HSM from day one.* A network round trip per signature. The
+  trait keeps it available later, especially for treasury keys.
+
+---
+
+## ADR-015 — Double-entry ledger, FIFO lots, integer math, on-chain deltas only
+
+**Decision.** PnL is computed only from confirmed on-chain balance deltas, in
+base units as integers, with FIFO cost basis, and every transaction produces
+balancing entries.
+
+**Why.** Quotes lie once slippage, partial fills or transfer fees are
+involved; floats drift; an unbalanced ledger cannot be reconciled against the
+chain. Double-entry makes "does this match the chain?" a mechanical check.
+
+**Rejected.**
+- *PnL from quoted prices.* Wrong the moment slippage or a Token-2022 transfer
+  fee ✅ appears.
+- *Floating point.* Rounding drift that compounds silently.
+- *Average cost basis.* Workable, but harder to audit trade by trade. FIFO
+  first; other methods later if needed.
+
+---
+
+## ADR-016 — Test ladder: unit → replay → LiteSVM → local validator → devnet → mainnet-simulate → paper → canary
+
+**Decision.** Several verification environments, each answering a different
+question, before any real-money execution.
+
+**Why.** Each level catches what the others cannot. LiteSVM executes real
+mainnet bytecode deterministically ✅. A local validator gives real runtime
+semantics. Devnet has real deployments of pump, PumpSwap and Raydium ✅.
+Mainnet `simulateTransaction` is the only place real pool state exists.
+
+**Rejected.**
+- *`solana-test-validator` as the main harness.* Slow per test and Windows
+  support is doubtful ⚠️; kept for a narrow integration tier.
+- *Devnet only.* No real liquidity or competition, so it proves wiring, not
+  profitability or latency.
+- *Straight to small mainnet size.* Pays real money to find bugs fixtures
+  catch for free.
+
+---
+
+## ADR-017 — Paper and dry-run are a pipeline terminal stage, not a strategy flag
+
+**Decision.** In paper mode an intent runs build → validate → risk → fees, and
+stops before submit, recording exactly what would have been sent.
+
+**Why.** If each strategy simulated itself, paper results would exercise
+different code from live trading and would miss pipeline bugs. Stopping at
+submit means paper and live share every stage up to the network.
+
+**Rejected.** *Strategy-level simulation* (unrepresentative). *A global
+dry-run boolean checked only inside submitters* (skips risk and fee realism).
+
+---
+
+## ADR-018 — Protocol logic lives only in adapters
+
+**Decision.** A `ProtocolAdapter` trait with feature-gated implementations.
+Strategies see only `MarketEvent`, `Quote` and `SwapIntent`.
+
+**Why.** An explicit requirement, and it makes adding a protocol a contained
+change with its own fixtures.
+
+**Rejected.**
+- *Protocol branches inside strategies.* Every new protocol edits every
+  strategy.
+- *Jupiter for all routing.* An extra network hop and an external dependency
+  in the hot path. Retained as an optional exit route and as a cross-check on
+  our own quotes ⚠️.
+
+---
+
+## ADR-019 — Linux is the deployment target; Windows is a development box
+
+**Decision.** Production runs on a Linux server near the chosen block engine
+region. The local Windows machine is for building, tests, replay and the
+dashboard.
+
+**Why.** Latency to the block engine and the gRPC provider dominates
+everything else, and the Solana toolchain is Linux-first.
+
+**Rejected.** *Trading from the home machine.* Acceptable for copy trading and
+intel; not viable for sniping or arbitrage, and it makes the machine's uptime
+a trading risk.
+
+---
+
+## ADR-020 — Sandwich attacks and wash trading are out of scope
+
+**Decision.** The platform does not front-run or sandwich other users'
+transactions and has no wash or volume-trading features. Arbitrage operates on
+landed state. Our own transactions may carry the `jitodontfront` marker ✅.
+
+**Why.** Sandwiching extracts value from ordinary users, and it is impractical
+anyway without a public mempool, which Solana does not have. Arbitrage and
+sniping are ordinary trading.
