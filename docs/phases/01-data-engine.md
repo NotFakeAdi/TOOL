@@ -349,3 +349,47 @@ This report is committed after the implementation so it can name the SHA.
 The CI result is appended in §9.2 once the workflow has actually run on the
 pushed commits. **Until that section names a run id and conclusion, CI is
 unverified for this phase.**
+
+### 9.2 CI result (verified)
+
+| Field | Value |
+|---|---|
+| Run | [34693312671](https://github.com/NotFakeAdi/TOOL/actions/runs/34693312671) |
+| Commit | `c3119665c456061d245a0bfc1f5771566acabb1f` |
+| Conclusion | **success** |
+| Duration | 3m14s (12:18:24 → 12:21:38 UTC) |
+| Runner | `ubuntu-24.04`, GitHub-hosted |
+| Tests on the runner | **269 passed, 0 failed** |
+| Architecture rules on the runner | `44 internal edges checked`, `44 files scanned`, all passed |
+
+All ten steps passed: checkout, Install Rust, Cache cargo, Formatting,
+Clippy, Tests, Doc tests, Architecture rules, Docs build.
+
+### 9.3 The first CI attempt failed, and it was my mistake
+
+Run [34693231688](https://github.com/NotFakeAdi/TOOL/actions/runs/34693231688)
+on `4e15d35` **failed** at the Formatting step. `cargo fmt --check` found
+unformatted code in `examples/latency_baseline.rs` and in the
+`large_enum_variant` allow attribute.
+
+**Cause**: I ran `cargo fmt --all` locally, then wrote the example and the
+attribute *after* it, then re-ran only clippy and the tests. The local gate
+therefore never saw the final state of the tree.
+
+**Fix**: commit `c311966`, which is formatting only — no logic changed.
+
+**Process correction**: the full gate runs as the last action before a commit,
+in one pass, rather than incrementally as edits land. Applied for the rest of
+this phase and going forward.
+
+Nothing about this failure was caught by my local run, which is exactly why
+the criterion required a real CI run rather than a local claim.
+
+### 9.4 Phase 1 commits
+
+| SHA | Contents |
+|---|---|
+| `5bd0ed1907ad5c4f5bdaaaa7ad8a2127c726d15b` | Phase 1 implementation |
+| `4e15d35` | Phase 1 report (this file) |
+| `c3119665c456061d245a0bfc1f5771566acabb1f` | Formatting fix; **the commit CI verified** |
+| this commit | CI result recorded above |
