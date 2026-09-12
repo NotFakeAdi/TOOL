@@ -51,6 +51,7 @@ Repository: `C:\dev\TOOL` → [NotFakeAdi/TOOL](https://github.com/NotFakeAdi/TO
 | 13. Resolve the three environment choices | **[18-environment.md](18-environment.md)** (new), ADR-026 |
 | 14. No Phase 1+ until Phase 0 passes | [13-plan.md](13-plan.md) Phase 0 |
 | 15. Eight-section report at the end of every phase | **[19-phase-reporting.md](19-phase-reporting.md)** (new) |
+| 16. FeePolicy format-agnostic; no v0 CU-price assumptions outside it | [14-execution-abstraction.md](14-execution-abstraction.md) §6, ADR-027, [07-risk.md](07-risk.md) §3 |
 
 ## Rules this design is held to
 

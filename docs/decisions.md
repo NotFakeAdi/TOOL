@@ -518,3 +518,40 @@ there is a pipeline to consume it buys nothing.
 **Accepted cost.** Latency numbers, `from_slot` retention and provider filter
 limits stay unproven until an endpoint exists, and are reported as known
 limitations rather than quietly assumed.
+
+---
+
+## ADR-027 — Fees are lamports; the CU-price model is one encoding behind `FeePolicy`
+
+**Decision.** Fee amounts crossing any module boundary are **lamports**.
+`compute_unit_price`, micro-lamports and compute-unit limits exist only inside
+a `TransactionFormat` implementation for the current (v0) message format.
+`FeePolicy` returns a `FeePlan` carrying `expected_fee` / `max_fee` in
+lamports plus an opaque `FeeEncoding`, and only the format layer turns that
+into instructions. See [14-execution-abstraction.md](14-execution-abstraction.md)
+§6.
+
+**Why.** Solana's fee documentation states that the upcoming v1 message format
+replaces `compute_unit_price × compute_unit_limit` with an absolute lamport
+amount set in message configuration ✅. If the CU-price model leaks into risk
+limits, signer caps, ledger maths, strategy config and analytics, adopting
+that format means editing all of them — and each edit is a chance to get a
+money calculation wrong. Lamports are the one unit both formats agree on.
+
+**Rejected.**
+- *Keep `cu_price` in the interfaces and adapt later.* The v0 assumption would
+  reach risk caps (`max_cu_price`), the signer, the ledger and every strategy
+  config. That is the retrofit this decision exists to avoid.
+- *Abstract only at build time, leave risk and analytics on CU price.* Caps
+  expressed in micro-lamports per CU are not comparable across formats, so a
+  limit would silently change meaning the day the format changes.
+- *Wait until the new format ships.* The cost of the abstraction now is one
+  struct and one trait; the cost later is a cross-cutting change to money
+  code under time pressure.
+
+**Enforcement.** A CI grep asserts `cu_price`, `compute_unit_price`,
+`compute_unit_limit` and `micro_lamports` appear only inside the v0 format
+crate and its tests — the same mechanical style as the no-`f64` rule.
+
+**Wrong if.** The future format never ships, in which case we carry one small
+indirection for nothing. That is a cheap bet against a documented change.

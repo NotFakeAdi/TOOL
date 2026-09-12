@@ -58,7 +58,7 @@ numbers.
 | `daily_loss_stop` | 0.10 SOL realized | Stops a bad day from becoming a bad week |
 | `daily_fee_tip_cap` | 0.05 SOL | Catches a loop that burns fees without trading |
 | `max_tip_per_tx` | 0.002 SOL | Tip cannot silently exceed edge |
-| `max_cu_price` | configured ceiling | Priority fee is charged on the requested CU limit ✅ |
+| `max_fee_per_tx` | 0.0005 SOL | Format-independent lamport cap on base + priority fee. The v0 CU-price ceiling is derived from it inside the format layer, never configured here (ADR-027) |
 | `max_trades_per_minute` | 6 per strategy | Bounds runaway loops |
 | `sol_balance_floor` | 0.05 SOL per wallet | Always able to pay for an exit |
 | `max_slippage_bps` | 300 entry / 1000 exit | Exits tolerate more because being stuck is worse |

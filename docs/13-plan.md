@@ -78,8 +78,16 @@ reboot from the operator ([18-environment.md](18-environment.md) §1), then
 9. **Environment recorded**: WSL distro, kernel, `rustc`/`cargo` versions,
    `CARGO_TARGET_DIR` location, and a clean-build wall time — the baseline for
    the §1 revisit trigger in [18-environment.md](18-environment.md).
-10. Phase 0 report written to `docs/phases/00-foundations.md` in the
-    [19-phase-reporting.md](19-phase-reporting.md) format.
+10. **Fee handling is format-agnostic** (ADR-027): `FeeIntent`/`FeePlan`
+    carry lamports only; a CI grep proves `cu_price`, `compute_unit_price`,
+    `compute_unit_limit` and `micro_lamports` appear only inside the v0
+    format crate and its tests; and a fixture `TransactionFormat` using
+    `MessageLevelFee` compiles and is selectable **without editing**
+    `strategy`, `risk`, `signer` or the execution interfaces
+    ([14-execution-abstraction.md](14-execution-abstraction.md) §6.4).
+11. Phase 0 report written to `docs/phases/00-foundations.md` in the
+    [19-phase-reporting.md](19-phase-reporting.md) format, including the exact
+    commit SHA and verbatim test output.
 
 **Not in this phase**: any chain interaction, any network call, any
 implementation behind a reserved interface.
@@ -155,8 +163,11 @@ keystore; `fees`; Jito client; RPC fan-out; `confirm`; WAL journal.
 5. Jito bundle submitted and confirmed on **testnet** ✅ (devnet unsupported
    ✅); rate limiting respects 1 req/s/region ✅ and a 429 never triggers a
    re-sign.
-6. Fee accounting: for 20 transactions, computed priority fee equals
-   `ceil(cu_price × cu_limit / 1e6)` ✅ matched against actual on-chain fees.
+6. Fee accounting, stated format-independently (ADR-027): for 20
+   transactions, `TransactionFormat::fee_of(message)` in lamports equals the
+   actual on-chain fee. The v0 encoder's own conformance test additionally
+   checks `5000 × signatures + ceil(cu_price × cu_limit / 1e6)` ✅ against
+   `fee_of`, and that check lives in the v0 crate, not in the pipeline.
 7. No key material appears in `TRACE`-level output of a full run
    (log-scraping test).
 

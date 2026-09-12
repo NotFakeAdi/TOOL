@@ -63,10 +63,10 @@ pub trait SubmissionPolicy: Send + Sync {
     fn rebroadcast(&self, attempt: &Attempt, elapsed_blocks: u64) -> RebroadcastAction;
 }
 
-/// Compute budget and priority fee.
+/// Priority spend, expressed so it survives a transaction-format change.
+/// See §6 — this trait never mentions compute units or micro-lamports.
 pub trait FeePolicy: Send + Sync {
-    fn compute_budget(&self, measured_cu: Option<u32>, ctx: &FeeCtx) -> ComputeBudget;
-    fn cu_price(&self, ctx: &FeeCtx) -> MicroLamports;
+    fn plan(&self, intent: &FeeIntent, ctx: &FeeCtx) -> Result<FeePlan, FeeError>;
 }
 ```
 
@@ -124,3 +124,100 @@ Policies decide *how* a transaction reaches the chain. They never decide
 whether it may: risk approval and signer policy sit upstream and are untouched
 by any of this (items 2 and 3 of the review). A new tip policy cannot raise a
 cap, widen an allowlist, or sign anything.
+
+---
+
+## 6. Fee format independence (ADR-027)
+
+Solana's fee documentation states that the upcoming v1 message format replaces
+`compute_unit_price × compute_unit_limit` with an **absolute lamport amount
+set in message configuration** ✅. Today's model must therefore be one
+*encoding*, not an assumption baked through the engine.
+
+### 6.1 The unit rule
+
+**Lamports are the only fee unit that crosses a module boundary.** Compute
+units, micro-lamports and CU prices exist solely inside the v0 format
+implementation.
+
+| Layer | Speaks | Never speaks |
+|---|---|---|
+| Strategies | nothing about fees (only intent + caps) | CU, micro-lamports |
+| Risk | `max_fee_per_tx` in lamports | `max_cu_price` |
+| `FeePolicy` | `FeeIntent` → `FeePlan` in lamports | how the fee is encoded |
+| `TransactionFormat` (v0) | CU limit, CU price, compute-budget instructions | — |
+| Signer | `max_fee` in lamports, re-derived from the built message | CU price |
+| Ledger | actual lamports from on-chain meta | any recomputation from CU |
+| Analytics | lamports per attempt | format-specific fields |
+
+### 6.2 Types
+
+```rust
+/// What the pipeline asks for. Format-agnostic by construction.
+pub struct FeeIntent {
+    pub urgency: Urgency,             // Normal | Elevated | Critical
+    pub max_total_fee: Lamports,      // hard cap from risk, format-independent
+    pub deadline_slots: u32,
+    pub measured_cu: Option<u32>,     // a hint from simulation, not a fee unit
+    pub lock_accounts: SmallVec<[Pubkey; 8]>,  // for congestion estimation
+}
+
+/// What a policy decides. Amounts in lamports; encoding is opaque above here.
+pub struct FeePlan {
+    pub expected_fee: Lamports,
+    pub max_fee: Lamports,            // the bound the signer re-checks
+    pub encoding: FeeEncoding,
+}
+
+pub enum FeeEncoding {
+    /// Current (v0) message format.
+    ComputeBudget { cu_limit: u32, cu_price_micro_lamports: u64 },
+    /// Reserved for the future message-level fee field. NOT implemented;
+    /// constructing it returns NotSupported until a format implements it.
+    MessageLevelFee { max_fee_lamports: u64 },
+}
+
+/// One implementation per transaction message format.
+pub trait TransactionFormat: Send + Sync {
+    fn id(&self) -> FormatId;
+    fn supports(&self, encoding: &FeeEncoding) -> bool;
+    /// Apply the fee decision to a message under construction.
+    fn apply_fee(&self, msg: &mut MessageDraft, plan: &FeePlan) -> Result<(), BuildError>;
+    /// Re-derive the fee this message will actually pay — used by the signer's
+    /// cap check, by validation, and to cross-check the ledger.
+    fn fee_of(&self, msg: &MessageView) -> Result<Lamports, FeeError>;
+}
+```
+
+### 6.3 Why `fee_of` matters
+
+The signer's cap is checked against `fee_of(final_message)`, not against what
+the policy intended. That closes the gap where a policy and an encoder
+disagree — and it works identically under any future format, because the
+question it asks is "how many lamports will this message pay?", which every
+format can answer.
+
+The v0 implementation answers it with
+`5000 × signatures + ceil(cu_price × cu_limit / 1_000_000)` ✅, using the
+**requested** limit ✅. A future format answers it by reading its fee field.
+Nothing upstream changes.
+
+### 6.4 Enforcement
+
+1. **CI grep**: `cu_price`, `compute_unit_price`, `compute_unit_limit` and
+   `micro_lamports` may appear only in the v0 format crate and its tests.
+   Same mechanism as the no-`f64` rule.
+2. **Dependency rule**: `risk`, `signer`, `strategy` and `ledger` must not
+   depend on the format crate; they see `Lamports` and the `FeePolicy` trait.
+3. **Add-a-format test**: a fixture `TransactionFormat` implementing
+   `MessageLevelFee` compiles and is selectable **without editing**
+   `strategy`, `risk`, `signer` or the execution interfaces. That test is the
+   acceptance evidence for this requirement — if it ever needs one of those
+   crates changed, the abstraction has leaked.
+
+### 6.5 What this does not do
+
+It does not attempt to predict the future format's fields or semantics. The
+`MessageLevelFee` variant is a placeholder that returns `NotSupported`; when
+the real format ships it will be verified against its documentation before
+anything is written against it, like every other external interface.
