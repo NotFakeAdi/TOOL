@@ -1,0 +1,16 @@
+[package]
+name = "tool-chain-state"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tool-types.workspace = true
+arc-swap.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -94,7 +94,7 @@ surprise at 3am.**
 |---|---|---|---|---|---|
 | `ReplaySource` | as recorded | ✅ | ✅ | ✅ | ✅ |
 | `YellowstoneSource` | Finalized | ✅ | ✅ | ✅ | ✅ (`from_slot`) |
-| `RpcWsSource` | Confirmed | partial | partial | limited | ❌ |
+| `RpcWsSource` (not built; see [18-environment.md](18-environment.md) §3) | Confirmed | ✅ accounts and slots only | ❌ | ❌ **no transaction feed** | ❌ |
 | `ShredStreamSource` (later) | **Unconfirmed** | ❌ | ❌ | n/a | ❌ |
 
 ---

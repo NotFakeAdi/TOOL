@@ -10,6 +10,21 @@ workspace = true
 
 [dependencies]
 tool-types.workspace = true
+tool-metrics.workspace = true
+bs58.workspace = true
+futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time", "io-util", "net"] }
+tokio-stream.workspace = true
+tonic.workspace = true
+yellowstone-grpc-client.workspace = true
+yellowstone-grpc-proto.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tool-testkit.workspace = true
+tool-chain-state.workspace = true
+tool-blockhash.workspace = true
+tonic = { workspace = true }

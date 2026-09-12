@@ -148,7 +148,7 @@ in Phase 1 — deferring the *purchase*, not the *interface*.
 | Capability | How it is built and tested with no paid endpoint |
 |---|---|
 | `ReplaySource` | Fixtures recorded from free RPC and from any trial endpoint; the determinism and ordering tests run entirely offline |
-| `RpcWsSource` | Public/free RPC websockets ✅; enough to drive dev and paper at low rates |
+| `RpcWsSource` | **Corrected in Phase 1, and not built.** RPC websockets can deliver slots and account state (`accountSubscribe`, `programSubscribe`), but not the transaction feed: `logsSubscribe` returns logs and a signature, not account keys or instructions, so decoding a swap would need a `getTransaction` round trip per signature — impractical at 100 requests/10s ✅. It was therefore never a viable paper-trading feed, and building it in Phase 1 would have added dependencies for a component that cannot do the job claimed for it. Deferred to the phase that actually needs account-level fallback. |
 | `YellowstoneSource` | Written in full against `yellowstone-grpc-client` 13.5 ✅; tested against a **recorded protobuf stream** played back through a local gRPC server, covering reconnect, `from_slot` replay ✅, ping/pong ✅ and `write_version` ordering ✅ |
 | Normalized events | Identical across all sources ([15-ingest-and-event-model.md](15-ingest-and-event-model.md)), so switching later changes one config line |
 

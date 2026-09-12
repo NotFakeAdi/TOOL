@@ -1,6 +1,10 @@
 # Latency-sensitive components and expected bottlenecks
 
-**Every number in this document is a budget, not a measurement.** Nothing has
+> **Phase 1 update (2026-09-12).** The *local* stages are now measured — see
+> §8 at the end of this document. Everything involving a provider or the
+> network is still unmeasured, so the budgets below stand for those.
+
+**Every number in this section is a budget, not a measurement.** Nothing has
 been built or timed. The point of Phase 1 is to replace these with histogram
 data; where a claim is a guess, it says so.
 
@@ -117,3 +121,47 @@ out.
 - No `unsafe` for speed without a measured, documented reason.
 - No optimization before Phase 1 histograms exist.
 - No claim of "low latency" in any report without p99 numbers behind it.
+
+---
+
+## 8. Measured: local stages (Phase 1, 2026-09-12)
+
+From `cargo run -p tool-ingest --example latency_baseline`, 200,000 account
+updates with a 165-byte payload, on the development machine (Ryzen 5 7600X,
+WSL2 Ubuntu 24.04). Nanoseconds.
+
+**Release build** — representative of production:
+
+| Stage | count | p50 | p90 | p99 | max |
+|---|---|---|---|---|---|
+| normalize (protobuf → `IngestEvent`) | 200,000 | 70 | 422 | 783 | 66,559 |
+| dispatch (lane handoff) | 200,000 | 60 | 81 | 432 | 78,655 |
+| state_apply (account cache write) | 200,000 | 70 | 91 | 130 | 151,039 |
+
+**Debug build** — what CI and the test suite run, 3–8× slower:
+
+| Stage | count | p50 | p90 | p99 | max |
+|---|---|---|---|---|---|
+| normalize | 200,000 | 220 | 409 | 858 | 124,991 |
+| dispatch | 200,000 | 309 | 628 | 7,555 | 379,647 |
+| state_apply | 200,000 | 589 | 898 | 1,417 | 2,729,983 |
+
+### What this says
+
+**Our own work is not the bottleneck.** Decode, cache write and lane handoff
+together cost roughly 200 nanoseconds at p50 in release. The budget table in
+§2 guessed 1–2 milliseconds for the equivalent stages, so it was pessimistic
+by three orders of magnitude, and the conclusion it drew stands even harder:
+the two network legs and the journal fsync dominate everything.
+
+**Optimising this code would be pointless right now.** A 50% improvement in
+decode saves 35 nanoseconds against network legs measured in milliseconds.
+That is why §7 forbids optimisation before measurement.
+
+### What this does not say
+
+Nothing here measures provider delivery latency, end-to-end reaction time,
+bundle landing, or anything that could be called sniper latency. Those need a
+real Yellowstone endpoint and a colocated host. The max column also includes
+allocator and scheduler noise from a shared development machine, not a tuned
+server.

@@ -1,22 +1,28 @@
-//! Deterministic replay from recorded fixtures.
+//! Deterministic replay, from recordings or hand-written fixtures.
 //!
-//! This is the source every test uses, and the reason the whole ingest layer
-//! is behind a trait: the same normalized events can be produced with no
-//! network, byte for byte, on every run.
+//! This is the source every offline test uses, and the reason the ingest layer
+//! is behind a trait: the same normalized events are produced with no network,
+//! identically, on every run.
 //!
-//! Fixtures use a small JSON dialect rather than serializing the domain types,
-//! which keeps `serde` out of `tool-types` and keeps fixtures readable by hand.
-//! Account addresses are written as a single byte, expanded to 32 identical
-//! bytes; that is a fixture convenience, not a chain encoding.
+//! Two input formats, for two different jobs:
+//!
+//! - **Recordings** ([`crate::record`]): full-fidelity captures of what a live
+//!   source produced. Used to prove decode and ordering behaviour.
+//! - **Fixtures** (this module): compact, hand-written JSON describing
+//!   already-decoded market events. Used to drive strategy tests, where
+//!   writing a byte-exact capture by hand would be unreadable. Account
+//!   addresses are written as a single byte and expanded to 32 identical
+//!   bytes; that is a fixture convenience, not a chain encoding.
 
 use std::collections::VecDeque;
 
 use serde::Deserialize;
 use tool_types::{
-    Certainty, EventKey, EventKind, EventProvenance, MarketEvent, MarketPayload, ProtocolId,
-    Pubkey, Signature, Slot, SourceId,
+    Amount, Certainty, EventKey, EventKind, EventProvenance, MarketEvent, MarketPayload,
+    ProtocolId, Pubkey, Signature, Slot, SourceId,
 };
 
+use crate::record::Recording;
 use crate::{DataSource, IngestError, IngestEvent, Ordering, SourceCapabilities};
 
 #[derive(Debug, Deserialize)]
@@ -196,8 +202,8 @@ impl FixtureEvent {
                     protocol: protocol.into(),
                     pool: key(pool),
                     trader: key(trader),
-                    base_in: tool_types::Amount::new(base_raw, decimals),
-                    quote_in: tool_types::Amount::new(quote_raw, 9),
+                    base_in: Amount::new(base_raw, decimals),
+                    quote_in: Amount::new(quote_raw, 9),
                     base_is_input,
                 },
             }),
@@ -239,21 +245,34 @@ impl ReplaySource {
     /// Build from already-constructed events.
     #[must_use]
     pub fn from_events(events: Vec<IngestEvent>) -> Self {
+        let account_updates = events.iter().any(|e| matches!(e, IngestEvent::Account(_)));
+        let block_meta = events
+            .iter()
+            .any(|e| matches!(e, IngestEvent::BlockMeta { .. }));
         Self {
             events: events.into(),
             capabilities: SourceCapabilities {
                 max_certainty: Certainty::Finalized,
                 min_certainty: Certainty::Unconfirmed,
-                account_updates: false,
-                block_meta: true,
+                account_updates,
+                block_meta,
                 failed_transactions: true,
                 replay_from_slot: true,
-                ordering: Ordering::SlotOrdered,
+                // Recordings preserve arrival order, including deliberate
+                // out-of-order account updates, so per-account versioning is
+                // what a consumer must rely on.
+                ordering: Ordering::PerAccountVersioned,
             },
         }
     }
 
-    /// Parse a fixture document.
+    /// Replay a full-fidelity recording.
+    #[must_use]
+    pub fn from_recording(recording: Recording) -> Self {
+        Self::from_events(recording.events)
+    }
+
+    /// Parse a compact market-event fixture.
     ///
     /// # Errors
     /// [`IngestError::Decode`] if the JSON does not match the fixture schema.
@@ -287,7 +306,7 @@ impl DataSource for ReplaySource {
         self.capabilities
     }
 
-    fn next(&mut self) -> Result<Option<IngestEvent>, IngestError> {
+    async fn next(&mut self) -> Result<Option<IngestEvent>, IngestError> {
         Ok(self.events.pop_front())
     }
 }
@@ -299,87 +318,84 @@ mod tests {
 
     const BASIC: &str = include_str!("../fixtures/replay-basic.json");
 
-    fn drain(json: &str) -> Vec<IngestEvent> {
+    async fn drain(json: &str) -> Vec<IngestEvent> {
         let mut source = ReplaySource::from_fixture_json(json).expect("fixture must parse");
         let mut out = Vec::new();
-        while let Some(event) = source.next().expect("replay must not fail") {
+        while let Some(event) = source.next().await.expect("replay must not fail") {
             out.push(event);
         }
         out
     }
 
-    #[test]
-    fn the_fixture_parses_and_yields_every_event() {
-        let events = drain(BASIC);
-        assert_eq!(events.len(), 7, "fixture should yield all recorded events");
+    fn market_events(events: Vec<IngestEvent>) -> Vec<MarketEvent> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                IngestEvent::Market(m) => Some(m),
+                _ => None,
+            })
+            .collect()
     }
 
-    #[test]
-    fn replay_is_deterministic_across_runs() {
-        let first = drain(BASIC);
-        for _ in 0..5 {
-            assert_eq!(
-                drain(BASIC),
-                first,
-                "replay must produce identical events every run"
-            );
+    #[tokio::test]
+    async fn the_fixture_parses_and_yields_every_event() {
+        assert_eq!(drain(BASIC).await.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn replay_is_deterministic_across_ten_runs() {
+        // Acceptance criterion 1.
+        let first = drain(BASIC).await;
+        for run in 1..10 {
+            assert_eq!(drain(BASIC).await, first, "run {run} differed from run 0");
         }
     }
 
-    #[test]
-    fn a_redelivered_event_is_deduplicated() {
+    #[tokio::test]
+    async fn a_redelivered_event_is_deduplicated() {
         // The fixture contains the same pool-created event twice, as a
         // reconnect replay would deliver it.
         let mut tracker = EventTracker::new();
-        let mut admissions = Vec::new();
-        for event in drain(BASIC) {
-            if let IngestEvent::Market(market) = event {
-                admissions.push(tracker.admit(&market));
-            }
-        }
+        let admissions: Vec<Admission> = market_events(drain(BASIC).await)
+            .iter()
+            .map(|m| tracker.admit(m))
+            .collect();
         assert!(
             admissions.contains(&Admission::Duplicate),
-            "the fixture's repeated event must be seen as a duplicate: {admissions:?}"
+            "the repeated event must be seen as a duplicate: {admissions:?}"
         );
     }
 
-    #[test]
-    fn a_higher_certainty_redelivery_upgrades_rather_than_duplicating() {
+    #[tokio::test]
+    async fn a_higher_certainty_redelivery_upgrades_rather_than_duplicating() {
         let mut tracker = EventTracker::new();
-        let mut upgrades = 0;
-        for event in drain(BASIC) {
-            if let IngestEvent::Market(market) = event
-                && matches!(tracker.admit(&market), Admission::Upgraded { .. })
-            {
-                upgrades += 1;
-            }
-        }
+        let upgrades = market_events(drain(BASIC).await)
+            .iter()
+            .filter(|m| matches!(tracker.admit(m), Admission::Upgraded { .. }))
+            .count();
         assert_eq!(
             upgrades, 1,
             "the fixture contains exactly one certainty upgrade"
         );
     }
 
-    #[test]
-    fn the_fixture_contains_an_unconfirmed_event_that_a_confirmed_gate_drops() {
+    #[tokio::test]
+    async fn the_fixture_contains_an_unconfirmed_event_that_a_confirmed_gate_drops() {
         let gate = CertaintyGate::new(Certainty::Confirmed);
-        let market: Vec<MarketEvent> = drain(BASIC)
-            .into_iter()
-            .filter_map(|e| match e {
-                IngestEvent::Market(m) => Some(m),
-                _ => None,
-            })
-            .collect();
-        let blocked = market.iter().filter(|m| !gate.allows(m)).count();
+        let blocked = market_events(drain(BASIC).await)
+            .iter()
+            .filter(|m| !gate.allows_market(m))
+            .count();
         assert!(
             blocked > 0,
-            "the fixture must exercise the gate, or the certainty model is untested"
+            "the fixture must exercise the gate, or certainty is untested"
         );
     }
 
-    #[test]
-    fn block_meta_carries_the_block_height_expiry_depends_on() {
+    #[tokio::test]
+    async fn block_meta_carries_the_block_height_expiry_depends_on() {
         let heights: Vec<u64> = drain(BASIC)
+            .await
             .into_iter()
             .filter_map(|e| match e {
                 IngestEvent::BlockMeta { block_height, .. } => Some(block_height),
@@ -394,7 +410,7 @@ mod tests {
         let json = r#"{"events":[{"type":"slot","slot":1,"unexpected":true}]}"#;
         assert!(
             ReplaySource::from_fixture_json(json).is_err(),
-            "typos in fixtures must fail loudly"
+            "typos must fail loudly"
         );
     }
 
@@ -406,9 +422,25 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn an_exhausted_source_returns_none() {
+    #[tokio::test]
+    async fn an_exhausted_source_returns_none() {
         let mut source = ReplaySource::from_events(vec![]);
-        assert!(source.next().unwrap().is_none());
+        assert!(source.next().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn declared_capabilities_match_what_the_events_actually_contain() {
+        // A source claiming block meta it does not deliver would pass
+        // negotiation and then starve the blockhash service.
+        let with_meta = ReplaySource::from_events(vec![IngestEvent::BlockMeta {
+            slot: Slot(1),
+            block_height: 1,
+            blockhash: [0; 32],
+        }]);
+        assert!(with_meta.capabilities().block_meta);
+
+        let without = ReplaySource::from_events(vec![IngestEvent::Slot { slot: Slot(1) }]);
+        assert!(!without.capabilities().block_meta);
+        assert!(!without.capabilities().account_updates);
     }
 }
