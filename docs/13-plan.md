@@ -1,12 +1,20 @@
 # Phased implementation plan with acceptance criteria
 
-**Nothing in this plan starts until the architecture is approved and the three
-open decisions are answered** ([03-providers-and-infra.md](03-providers-and-infra.md)
-§9).
+**Architecture approved with amendments on 2026-09-12**
+([README.md](README.md)). The three environment decisions are resolved in
+[18-environment.md](18-environment.md); one of them — WSL2 — still needs an
+elevated command and a reboot from the operator, so **Phase 0 has not
+started**.
 
-Every phase ends with the **standard gate**, and no phase is "done" without
-its output recorded in `docs/phases/NN.md`, including anything that did not
-run:
+**Phase 1+ does not begin until Phase 0 passes every acceptance criterion
+below** (review item 14).
+
+Every phase ends with the **standard gate** and an eight-section report in
+`docs/phases/NN-<name>.md` following
+[19-phase-reporting.md](19-phase-reporting.md): files changed, tests executed,
+passed/failed, acceptance-criteria status, known limitations, security review,
+latency measurements where applicable, and exact next-phase prerequisites.
+Anything that did not run is listed as not run, with the reason:
 
 - `cargo fmt --check`
 - `cargo clippy --all-targets -- -D warnings`
@@ -20,24 +28,61 @@ run:
 
 ## Phase 0 — Foundations
 
-**Blocked on**: toolchain decision (no Rust or C++ linker on this machine).
+**Blocked on**: WSL2. Needs an elevated `wsl --install -d Ubuntu-24.04` and a
+reboot from the operator ([18-environment.md](18-environment.md) §1), then
+`rustup`. Nothing else blocks it.
 
-**Deliverables**: Cargo + npm workspaces; `types`, `config`, `bus` (trait +
-in-process impl), error taxonomy, `testkit` skeleton; dependency-rule check
-script; CI; repo restructure (dashboard to `apps/`); `CARGO_TARGET_DIR`
-outside OneDrive.
+**Deliverables**
+
+*Working crates*
+- Cargo workspace + npm workspace skeleton
+- `types`: `Amount`, ids, `MarketEvent`, `SwapIntent`, `Fill`, and
+  `EventProvenance`/`Certainty` (ADR-022)
+- `config`: typed, validated, secrets by reference, redacting `Debug`
+- `bus`: trait + in-process implementation
+- error taxonomy, `testkit` skeleton, injected `Clock`/`Rng`
+- dependency-rule check script + CI pipeline
+- `CARGO_TARGET_DIR` on ext4 inside WSL
+
+*Reserved interfaces — compiled, unimplemented, no stub values*
+- Execution policy traits: `BundlePlanner`, `TipPolicy`, `SubmissionPolicy`,
+  `FeePolicy`, plus the `default-v1` config ([14-execution-abstraction.md](14-execution-abstraction.md))
+- `DataSource` + `SourceCapabilities` + `EventKey` ([15-ingest-and-event-model.md](15-ingest-and-event-model.md))
+- `Strategy`, `StrategySpec`, `Signal`, signal bus types ([16-strategy-framework.md](16-strategy-framework.md))
+- The six arbitrage traits ([16-strategy-framework.md](16-strategy-framework.md) §4)
+- Reserved module crates ([17-reserved-modules.md](17-reserved-modules.md))
 
 **Acceptance**
-1. Standard gate passes locally and in CI.
-2. Dependency-rule check **fails** when a deliberate forbidden edge is added,
-   and passes when removed (the check is itself tested).
-3. `Amount` arithmetic has property tests; no `f64` appears anywhere in
-   `types` (grep-asserted in CI).
-4. TypeScript 7 lint path resolved: either typescript-eslint works ⚠️ or a
-   documented alternative is in place.
-5. A build produces no warnings and emits reproducible lockfiles.
+1. Standard gate passes in WSL and in CI.
+2. Dependency-rule check **fails** when a deliberate forbidden edge is added
+   and passes when removed — the check is itself tested. Covers strategies and
+   the reserved crates (no path to `signer`, `submit`, `wallets`).
+3. `Amount` arithmetic has property tests; no `f64` anywhere in `types`
+   (grep-asserted in CI).
+4. TypeScript 7 lint path resolved: typescript-eslint works ⚠️ or a documented
+   alternative is in place.
+5. Zero warnings; lockfiles committed and reproducible.
+6. **Reserved interfaces are provably inert**: a test asserts every reserved
+   trait method either does not compile without an implementation or returns
+   `unimplemented!()` / `NotSupported`. No reserved path returns a plausible
+   value (ADR-025).
+7. **Certainty is enforceable**: a test shows an event below a strategy's
+   declared `min_certainty` is never delivered, and that a source whose
+   declared capabilities cannot satisfy a strategy spec is a **startup
+   error** (ADR-022).
+8. **Execution policy is configurable and bounded**: `default-v1` parses and
+   validates; the §3 invariants of
+   [14-execution-abstraction.md](14-execution-abstraction.md) (≤5 transactions,
+   ≤1232 bytes, minimum tip, tip caps, no tip account in a lookup table) are
+   unit-tested offline, and a policy violating one fails closed.
+9. **Environment recorded**: WSL distro, kernel, `rustc`/`cargo` versions,
+   `CARGO_TARGET_DIR` location, and a clean-build wall time — the baseline for
+   the §1 revisit trigger in [18-environment.md](18-environment.md).
+10. Phase 0 report written to `docs/phases/00-foundations.md` in the
+    [19-phase-reporting.md](19-phase-reporting.md) format.
 
-**Not in this phase**: any chain interaction.
+**Not in this phase**: any chain interaction, any network call, any
+implementation behind a reserved interface.
 
 ---
 

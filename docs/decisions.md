@@ -382,3 +382,139 @@ landed state. Our own transactions may carry the `jitodontfront` marker ✅.
 **Why.** Sandwiching extracts value from ordinary users, and it is impractical
 anyway without a public mempool, which Solana does not have. Arbitrage and
 sniping are ordinary trading.
+
+---
+
+# Amendments from the architecture review (2026-09-12)
+
+## ADR-021 — Bundling and tipping are policy-driven, not hardcoded
+
+**Decision.** `BundlePlanner`, `TipPolicy`, `SubmissionPolicy` and `FeePolicy`
+are traits selected by configuration and recorded per attempt. ADR-006's tip
+placement survives as the shipping default `default-v1`, not as the
+architecture. See [14-execution-abstraction.md](14-execution-abstraction.md).
+
+**Why.** Jito's tip guidance is operational advice that can change ✅; a
+multi-wallet bundle has no single "main transaction" to hold the tip; and tip
+percentile versus land rate is measurable, so it must be configurable and
+recorded rather than baked in.
+
+**Rejected.**
+- *Keep it hardcoded.* Cheapest now, but blocks the experiment that determines
+  whether tipping more is worth it.
+- *Let each strategy choose its tip.* Strategies must not know about
+  execution, and per-strategy tipping is unbounded cost.
+- *Adaptive/learned tipping now.* Nothing to learn from until attempts exist;
+  reserved as `TipSource::Adaptive`.
+
+**Constraint.** A policy can pick tactics but cannot break the invariants in
+§3 of that document, and cannot raise a risk cap or widen a signer allowlist.
+
+---
+
+## ADR-022 — Certainty is part of the normalized event model
+
+**Decision.** Every `MarketEvent` carries `EventProvenance` including a
+`Certainty` ladder (`Unconfirmed | Processed | Confirmed | Finalized`), and
+every strategy declares `min_certainty`. Nothing emits `Unconfirmed` yet.
+See [15-ingest-and-event-model.md](15-ingest-and-event-model.md).
+
+**Why.** ShredStream delivers pre-consensus data: an event that may never
+become a transaction. Requirement 7 says adding it later must not change
+strategies or the event model — which is only possible if the model can
+already express "this might not land".
+
+**Rejected.**
+- *Add certainty when ShredStream arrives.* A breaking change to every
+  strategy, which is precisely what the requirement forbids.
+- *A separate event type per source.* Strategies would branch on source, and
+  protocol knowledge would leak into them.
+- *A boolean `is_unconfirmed`.* Cannot express the confirmed/finalized
+  distinction the ledger already depends on.
+
+---
+
+## ADR-023 — Strategies split into signal producers and executors
+
+**Decision.** Launch intelligence, whale/flow and wallet-following are
+*producers* emitting `Signal`s; sniper, copy trading, momentum and arbitrage
+are *executors* emitting intents. Shared blocks (sizing, exits, cooldowns,
+filters, position book) live in `strategy/common`.
+
+**Why.** The seven required families are not seven of the same thing. Without
+the split, every executor rebuilds its own derived data and the same market
+condition gets three inconsistent answers.
+
+**Rejected.**
+- *Every strategy self-contained.* Duplicate derived series, duplicated
+  filters, and no way to reuse a signal across executors.
+- *One configurable mega-strategy.* A mode switch is not an abstraction; it
+  makes every family's bugs everyone's bugs.
+
+---
+
+## ADR-024 — Arbitrage gets six explicit interfaces, reserved and unimplemented
+
+**Decision.** `OpportunityDetector`, `RouteGenerator`, `ProfitCalculator`,
+`ExecutionCostModel`, `AtomicityValidator`, `NetProfitGate`, in that mandatory
+order, with `NetProfitGate` the only path to an intent. Defined in Phase 0,
+implemented no earlier than Phase 6.
+
+**Why.** Arbitrage fails on cost accounting and atomicity far more often than
+on detection. Separating exact gross profit from total execution cost — base
+fee, priority fee on the requested CU limit ✅, tip, ATA rent, Token-2022
+transfer fees ✅ — makes the failure mode visible instead of hidden in one
+"is it profitable?" function.
+
+**Rejected.**
+- *Implement it now.* It needs the pipeline, ledger and adapters proven first.
+- *A single `find_arbitrage()`.* Hides cost and atomicity, the two things that
+  decide whether the trade is real.
+- *Float profit estimation.* Rounding decides marginal trades, and marginal
+  trades are most of them.
+
+**Atomicity rule.** A route that cannot execute in one transaction executes as
+a bundle or not at all. A half-executed cycle is an unhedged position nobody
+chose.
+
+---
+
+## ADR-025 — Reserved modules get boundaries now, implementations later
+
+**Decision.** `token-intel`, `wallet-graph`, `scanner`, `opportunity`,
+`backtest`, `alerts` and `exec-analytics` exist as crates with traits and no
+implementations. See [17-reserved-modules.md](17-reserved-modules.md).
+
+**Why.** A boundary reserved now costs a file; retrofitted after three
+strategies have grown private versions of the same logic costs a refactor of
+all three. The dependency rules for these crates enter CI when the crates are
+created, so the boundary is enforced from the first commit.
+
+**Rejected.**
+- *Create them when needed.* Guarantees the retrofit.
+- *Stub implementations returning defaults.* That is fake functionality
+  wearing a real interface; an unimplemented path must fail loudly.
+
+---
+
+## ADR-026 — Environment: WSL2, a repo outside OneDrive, deferred Yellowstone purchase
+
+**Decision.** Develop in WSL2 Ubuntu; repository at `C:\dev\TOOL` pushed to a
+private GitHub repo; no paid Yellowstone endpoint until the replay and RPC
+pipeline works, with the Yellowstone implementation still written to
+production standard. See [18-environment.md](18-environment.md).
+
+**Why.** Production is Linux, so development should be. OneDrive would sync
+and lock a multi-gigabyte `target/` directory. And paying for a feed before
+there is a pipeline to consume it buys nothing.
+
+**Rejected.**
+- *Native Windows toolchain.* Loses production parity, and leaves LiteSVM and
+  local-validator tiers unverified on Windows ⚠️.
+- *Repo on the Desktop.* That is inside OneDrive.
+- *Buy the feed now.* Untestable until Phase 1 exists; the interface being
+  ready is what matters, not the subscription.
+
+**Accepted cost.** Latency numbers, `from_slot` retention and provider filter
+limits stay unproven until an endpoint exists, and are reported as known
+limitations rather than quietly assumed.
