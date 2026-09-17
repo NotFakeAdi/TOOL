@@ -83,6 +83,9 @@ pub struct SolanaRpc {
     url: String,
 }
 
+/// A token account: (address, mint, amount).
+pub type TokenAccount = (Pubkey, Pubkey, u64);
+
 fn u64_of(method: &str, v: &Value, what: &str) -> Result<u64, RpcError> {
     v.as_u64()
         .ok_or_else(|| RpcError::malformed(method, format!("{what} is not a u64")))
@@ -426,7 +429,7 @@ impl SolanaRpc {
         owner: &Pubkey,
         program: &Pubkey,
         commitment: Commitment,
-    ) -> Result<(Slot, Vec<(Pubkey, Pubkey, u64)>), RpcError> {
+    ) -> Result<(Slot, Vec<TokenAccount>), RpcError> {
         const M: &str = "getTokenAccountsByOwner";
         let r = self.call(
             M,
