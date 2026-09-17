@@ -184,6 +184,15 @@ impl Strategy for LaunchIntel {
         out
     }
 
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        let passed = self.judged.iter().filter(|(_, p)| *p).count();
+        vec![
+            ("tracking".to_owned(), self.tracked.len().to_string()),
+            ("judged".to_owned(), self.judged.len().to_string()),
+            ("passed".to_owned(), passed.to_string()),
+        ]
+    }
+
     fn on_tick(&mut self, slot: Slot, _view: &dyn MarketView) -> StrategyOutput {
         let mut out = StrategyOutput::default();
         if self.config.mode == Mode::Off {

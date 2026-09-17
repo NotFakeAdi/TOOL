@@ -240,6 +240,10 @@ impl Strategy for MomentumTrader {
         self.book.filled(&fill.intent_id);
     }
 
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        crate::count_by_name(self.skips.iter().map(|(_, s)| s))
+    }
+
     fn on_rejected(&mut self, intent_id: &IntentId, _reason: &str) {
         self.book.rejected(intent_id);
     }

@@ -263,3 +263,74 @@ async fn an_engine_that_does_not_answer_times_out_honestly() {
     assert_eq!(code, StatusCode::GATEWAY_TIMEOUT);
     assert!(body.contains("may or may not"));
 }
+
+#[tokio::test]
+async fn intelligence_queries_are_answered_or_reported_unknown() {
+    let dir = std::env::temp_dir().join(format!("tool-api-query-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bus = Arc::new(InProcBus::new(16));
+    let state = AppState::new(bus.clone(), &config(&dir.join("a.jsonl"), &dir)).unwrap();
+    let app = router(state);
+    let (query_subject, answer_subject) = tool_protocol::bus::query_subjects("e1");
+    let mut queries = bus.subscribe(&query_subject).unwrap();
+    let engine_bus = bus.clone();
+    tokio::spawn(async move {
+        while let Ok(p) = queries.recv().await {
+            let q: tool_protocol::bus::QueryEnvelope = serde_json::from_slice(&p).unwrap();
+            let data = (q.kind == "token")
+                .then(|| serde_json::json!({"mint": q.key, "observed_holders": null}));
+            let r = tool_protocol::bus::QueryResult {
+                id: q.id,
+                error: None,
+                data,
+            };
+            engine_bus
+                .publish(&answer_subject, serde_json::to_vec(&r).unwrap())
+                .unwrap();
+        }
+    });
+    let mint = "So11111111111111111111111111111111111111112";
+    let (code, body) = call(
+        &app,
+        "GET",
+        &format!("/api/engines/e1/token/{mint}"),
+        Some("viewer-token"),
+        "",
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("\"observed_holders\":null"),
+        "unknown stays null: {body}"
+    );
+    let (code, _) = call(
+        &app,
+        "GET",
+        &format!("/api/engines/e1/wallet/{mint}"),
+        Some("viewer-token"),
+        "",
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = call(
+        &app,
+        "GET",
+        "/api/engines/e1/token/not%20base58!",
+        Some("viewer-token"),
+        "",
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("/api/engines/e1/token/{mint}"),
+            None,
+            ""
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}

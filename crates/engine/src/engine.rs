@@ -38,7 +38,8 @@ use crate::gate::LiveGate;
 use crate::wallets::{WalletSpec, Wallets};
 use tool_protocol::control::{AuditEntry, Command, CommandError, KillScope, ModeArg};
 use tool_protocol::status::{
-    AttemptView, DecodeView, EngineStatus, LogEntry, PnlView, StrategyView, WalletView,
+    AttemptView, DecodeView, EngineStatus, FeedEntry, LogEntry, PnlView, PoolRow, StrategyView,
+    TokenView, WalletIntelView, WalletView,
 };
 
 /// Everything the engine needs from the cluster for execution.
@@ -217,6 +218,10 @@ pub struct Engine<S: Syncer> {
     /// Next attempt number for intents re-planned after expiry.
     next_attempt: BTreeMap<IntentId, u32>,
     bundler: tool_execution::bundle::Bundler,
+    feed: VecDeque<FeedEntry>,
+    launches: VecDeque<FeedEntry>,
+    scanner: tool_scanner::Scanner,
+    config_summary: Vec<(String, String)>,
 }
 
 const fn mode_of(m: ModeArg) -> Mode {
@@ -420,6 +425,10 @@ impl<S: Syncer> Engine<S> {
             disk_used_bps: None,
             next_attempt: BTreeMap::new(),
             bundler: tool_execution::bundle::Bundler::new(addresses_for_bundler),
+            feed: VecDeque::new(),
+            launches: VecDeque::new(),
+            scanner: tool_scanner::Scanner::new(150),
+            config_summary: Vec::new(),
         }
     }
 
@@ -503,9 +512,168 @@ impl<S: Syncer> Engine<S> {
         }
     }
 
+    /// Set the configuration summary shown to operators (no secrets).
+    pub fn set_config_summary(&mut self, summary: Vec<(String, String)>) {
+        self.config_summary = summary;
+    }
+
+    fn record_feed(&mut self, event: &MarketEvent) {
+        let b58 = |k: &Pubkey| tool_chain_tx::pubkey_to_base58(k);
+        let entry = match &event.payload {
+            tool_types::MarketPayload::PoolCreated {
+                protocol,
+                pool,
+                base_mint,
+                creator,
+                ..
+            } => FeedEntry {
+                slot: event.provenance.slot.0,
+                kind: "pool_created".into(),
+                protocol: format!("{protocol:?}"),
+                pool: Some(b58(pool)),
+                mint: Some(b58(base_mint)),
+                actor: creator.as_ref().map(b58),
+                side: None,
+                base: None,
+                quote: None,
+                signature: tool_chain_tx::signature_to_base58(&event.key.signature),
+            },
+            tool_types::MarketPayload::Swap {
+                protocol,
+                pool,
+                trader,
+                base_in,
+                quote_in,
+                base_is_input,
+            } => FeedEntry {
+                slot: event.provenance.slot.0,
+                kind: "swap".into(),
+                protocol: format!("{protocol:?}"),
+                pool: Some(b58(pool)),
+                mint: self.state.pools().get(pool).map(|e| b58(&e.base_mint)),
+                actor: Some(b58(trader)),
+                side: Some(if *base_is_input { "sell" } else { "buy" }.into()),
+                base: Some(base_in.raw()),
+                quote: Some(quote_in.raw()),
+                signature: tool_chain_tx::signature_to_base58(&event.key.signature),
+            },
+            tool_types::MarketPayload::Migration {
+                from,
+                to,
+                base_mint,
+                pool,
+            } => FeedEntry {
+                slot: event.provenance.slot.0,
+                kind: "migration".into(),
+                protocol: format!("{from:?}->{to:?}"),
+                pool: pool.as_ref().map(b58),
+                mint: Some(b58(base_mint)),
+                actor: None,
+                side: None,
+                base: None,
+                quote: None,
+                signature: tool_chain_tx::signature_to_base58(&event.key.signature),
+            },
+            _ => return,
+        };
+        if entry.kind == "pool_created" {
+            if self.launches.len() == 200 {
+                self.launches.pop_back();
+            }
+            self.launches.push_front(entry.clone());
+        }
+        if self.feed.len() == 500 {
+            self.feed.pop_back();
+        }
+        self.feed.push_front(entry);
+        self.scanner.observe(event);
+    }
+
+    fn pool_row(&self, facts: &tool_types::PoolFacts, swaps: u32, volume: u128) -> PoolRow {
+        PoolRow {
+            pool: tool_chain_tx::pubkey_to_base58(&facts.pool),
+            protocol: format!("{:?}", facts.protocol),
+            base_mint: tool_chain_tx::pubkey_to_base58(&facts.base_mint),
+            quote_reserve: facts.quote_reserve,
+            base_reserve: facts.base_reserve,
+            market_cap: facts.market_cap_quote.map(|m| m.to_string()),
+            swaps,
+            volume: volume.to_string(),
+            tradable: facts.tradable,
+            sellable: format!("{:?}", facts.sellable),
+            transfer_fee_bps: facts.transfer_fee_bps,
+        }
+    }
+
+    /// Token intelligence view.
+    #[must_use]
+    pub fn token_view(&self, mint: &Pubkey) -> TokenView {
+        let f = self.state.intel.facts(mint);
+        let b58 = |k: &Pubkey| tool_chain_tx::pubkey_to_base58(k);
+        TokenView {
+            mint: b58(mint),
+            creator: f.creator.as_ref().map(b58),
+            launched_slot: f.launched_slot.map(|s| s.0),
+            observed_holders: f.observed_holders,
+            creator_prior_launches: f.creator_prior_launches,
+            creator_prior_migrations: f.creator_prior_migrations,
+            buys: f.buys,
+            sells: f.sells,
+            top_holders: self
+                .state
+                .intel
+                .top_holders(mint, 10)
+                .map(|(h, share)| (h.iter().map(|(k, a)| (b58(k), *a)).collect(), share)),
+            pools: self
+                .state
+                .pools()
+                .iter()
+                .filter(|(_, e)| e.base_mint == *mint)
+                .filter_map(|(p, _)| {
+                    self.state
+                        .resolve(p)
+                        .ok()
+                        .map(|(_, f)| self.pool_row(&f, 0, 0))
+                })
+                .collect(),
+        }
+    }
+
+    /// Wallet intelligence view; `None` when the wallet was never observed.
+    #[must_use]
+    pub fn wallet_view(&self, wallet: &Pubkey) -> Option<WalletIntelView> {
+        let r = self.state.graph.report(wallet)?;
+        let b58 = |k: &Pubkey| tool_chain_tx::pubkey_to_base58(k);
+        Some(WalletIntelView {
+            wallet: b58(wallet),
+            trades: r.facts.trades,
+            closed: r.facts.closed,
+            wins: r.facts.wins,
+            realized_pnl_lamports: r.facts.realized_pnl_lamports.map(|p| p.to_string()),
+            win_rate_bps: r.win_rate_bps,
+            roi_bps: r.roi_bps,
+            mean_hold_slots: r.facts.mean_hold_slots,
+            last_trade_slot: r.facts.last_trade_slot.map(|s| s.0),
+            class: format!("{:?}", r.facts.class),
+            protocols: r
+                .protocols
+                .iter()
+                .map(|(p, n)| (format!("{p:?}"), *n))
+                .collect(),
+            median_entry_market_cap: r.median_entry_market_cap.map(|m| m.to_string()),
+            funded_by: r
+                .funded_by
+                .iter()
+                .map(|e| (b58(&e.from), e.lamports, e.slot.0))
+                .collect(),
+            cluster: r.cluster.map(|c| c.0),
+        })
+    }
+
     /// A normalized event.
     pub fn on_market_event(&mut self, event: &MarketEvent) {
         let start = Instant::now();
+        self.record_feed(event);
         // Events delivered already decoded (recordings, other sources) still
         // teach the state which pool trades which mint.
         if let tool_types::MarketPayload::PoolCreated {
@@ -2090,6 +2258,7 @@ impl<S: Syncer> Engine<S> {
                     configured: format!("{:?}", slot.configured),
                     effective: format!("{:?}", self.mode(&s.id)),
                     wallets: s.wallets.iter().map(|w| w.0).collect(),
+                    diagnostics: slot.strategy.diagnostics(),
                 })
                 .collect(),
             wallets: self
@@ -2149,6 +2318,47 @@ impl<S: Syncer> Engine<S> {
                 .ok()
                 .map(|l| format!("{l:?}")),
             metrics: self.metrics.render_prometheus(),
+            feed: self.feed.iter().take(200).cloned().collect(),
+            launches: self.launches.iter().take(100).cloned().collect(),
+            top_pools: {
+                let mut scanner = self.scanner.clone();
+                let result = scanner.scan(
+                    &tool_scanner::ScanCriteria {
+                        min_liquidity: None,
+                        max_age_slots: None,
+                        min_volume: None,
+                        quote_mints: vec![],
+                        tradable_only: false,
+                        limit: 50,
+                    },
+                    self.state.slot(),
+                    &|p| self.state.resolve(p).ok().map(|(_, f)| f),
+                );
+                result
+                    .hits
+                    .iter()
+                    .map(|h| self.pool_row(&h.facts, h.swaps, h.volume))
+                    .collect()
+            },
+            unresolved_pools: {
+                let mut scanner = self.scanner.clone();
+                scanner
+                    .scan(
+                        &tool_scanner::ScanCriteria {
+                            min_liquidity: None,
+                            max_age_slots: None,
+                            min_volume: None,
+                            quote_mints: vec![],
+                            tradable_only: false,
+                            limit: 0,
+                        },
+                        self.state.slot(),
+                        &|p| self.state.resolve(p).ok().map(|(_, f)| f),
+                    )
+                    .unresolved
+                    .len()
+            },
+            config: self.config_summary.clone(),
         }
     }
 

@@ -27,7 +27,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
 use tool_bus::Bus;
-use tool_protocol::bus::{CommandEnvelope, CommandResult, subjects};
+use tool_protocol::bus::{
+    CommandEnvelope, CommandResult, QueryEnvelope, QueryResult, query_subjects, subjects,
+};
 use tool_protocol::control::Command;
 
 /// A role.
@@ -383,6 +385,104 @@ async fn command(
     }
 }
 
+async fn query(
+    state: Arc<AppState>,
+    headers: &HeaderMap,
+    engine: String,
+    kind: &str,
+    key: String,
+) -> Response {
+    if state.authenticate(headers).is_none() {
+        return unauthorized();
+    }
+    if !state.engines.contains(&engine) {
+        return json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "unknown engine"}),
+        );
+    }
+    if key.len() > 64 || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return json(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "not a base58 address"}),
+        );
+    }
+    let id = blake3::hash(format!("{kind}{key}{:?}", Instant::now()).as_bytes()).to_hex()[..16]
+        .to_owned();
+    let (query_subject, answer_subject) = query_subjects(&engine);
+    let mut answers = match state.bus.subscribe(&answer_subject) {
+        Ok(r) => r,
+        Err(e) => {
+            return json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error": e.to_string()}),
+            );
+        }
+    };
+    let envelope = QueryEnvelope {
+        id: id.clone(),
+        kind: kind.to_owned(),
+        key,
+    };
+    let Ok(payload) = serde_json::to_vec(&envelope) else {
+        return json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "encode"}),
+        );
+    };
+    if let Err(e) = state.bus.publish(&query_subject, payload) {
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": e.to_string()}),
+        );
+    }
+    let wait = async {
+        loop {
+            match answers.recv().await {
+                Ok(p) => {
+                    if let Ok(r) = serde_json::from_slice::<QueryResult>(&p)
+                        && r.id == id
+                    {
+                        return Some(r);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    };
+    match tokio::time::timeout(state.timeout, wait).await {
+        Ok(Some(QueryResult { error: Some(e), .. })) => {
+            json(StatusCode::BAD_REQUEST, serde_json::json!({"error": e}))
+        }
+        Ok(Some(QueryResult { data: Some(d), .. })) => json(StatusCode::OK, d),
+        Ok(Some(_)) => json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "nothing observed for this address"}),
+        ),
+        _ => json(
+            StatusCode::GATEWAY_TIMEOUT,
+            serde_json::json!({"error": "engine did not answer"}),
+        ),
+    }
+}
+
+async fn token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    UrlPath((engine, mint)): UrlPath<(String, String)>,
+) -> Response {
+    query(state, &headers, engine, "token", mint).await
+}
+
+async fn wallet(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    UrlPath((engine, address)): UrlPath<(String, String)>,
+) -> Response {
+    query(state, &headers, engine, "wallet", address).await
+}
+
 fn content_type(path: &Path) -> Option<&'static str> {
     Some(match path.extension()?.to_str()? {
         "html" => "text/html; charset=utf-8",
@@ -444,6 +544,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/engines", get(engines))
         .route("/api/engines/{engine}/status", get(status))
         .route("/api/engines/{engine}/commands", post(command))
+        .route("/api/engines/{engine}/token/{mint}", get(token))
+        .route("/api/engines/{engine}/wallet/{address}", get(wallet))
         .route("/", get(index))
         .route("/{*path}", get(dashboard))
         .layer(DefaultBodyLimit::max(16 * 1024))

@@ -326,6 +326,32 @@ pub trait Strategy {
     /// Delivered so a strategy can stop retrying something that will keep
     /// being refused; rejections are recorded centrally either way.
     fn on_rejected(&mut self, _intent_id: &IntentId, _reason: &str) {}
+
+    /// Named facts about the strategy's own state for operators (skip
+    /// reasons, leader statistics). Empty unless a strategy has any.
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
+/// Count values by their debug name (for skip-reason diagnostics).
+pub fn count_by_name<'a, T: std::fmt::Debug + 'a>(
+    items: impl Iterator<Item = &'a T>,
+) -> Vec<(String, String)> {
+    let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for item in items {
+        let name = format!("{item:?}");
+        let name = name
+            .split(['(', ' ', '{'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        *counts.entry(format!("skip.{name}")).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .collect()
 }
 
 #[cfg(test)]

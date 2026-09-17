@@ -62,7 +62,9 @@ pub enum RunError {
     Source(String),
 }
 
-pub use tool_protocol::bus::{CommandEnvelope, CommandResult, subjects};
+pub use tool_protocol::bus::{
+    CommandEnvelope, CommandResult, QueryEnvelope, QueryResult, query_subjects, subjects,
+};
 
 /// A started engine and what it holds.
 pub struct Started {
@@ -252,6 +254,7 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
         gate: LiveGate::new(config.allow_live_trading, cluster_id, data_dir.join("ARM")),
         metrics: metrics.clone(),
     });
+    engine.set_config_summary(config_summary(config));
     let recovered = match recovery {
         Some(r) => engine.recover(&r.records).map_err(RunError::Journal)?,
         None => (0, 0),
@@ -334,6 +337,88 @@ pub fn refresh_accounts<S: Syncer>(engine: &mut Engine<S>, cluster: &RpcCluster)
     applied
 }
 
+/// Answer one intelligence query.
+pub fn handle_query<S: Syncer>(engine: &Engine<S>, payload: &[u8]) -> QueryResult {
+    let q = match serde_json::from_slice::<QueryEnvelope>(payload) {
+        Ok(q) => q,
+        Err(e) => {
+            return QueryResult {
+                id: String::new(),
+                error: Some(format!("malformed query: {e}")),
+                data: None,
+            };
+        }
+    };
+    let Ok(key) = tool_chain_tx::pubkey_from_base58(&q.key) else {
+        return QueryResult {
+            id: q.id,
+            error: Some("key is not a base58 address".into()),
+            data: None,
+        };
+    };
+    let data = match q.kind.as_str() {
+        "token" => serde_json::to_value(engine.token_view(&key)).ok(),
+        "wallet" => engine
+            .wallet_view(&key)
+            .and_then(|v| serde_json::to_value(v).ok()),
+        other => {
+            return QueryResult {
+                id: q.id,
+                error: Some(format!("unknown query kind '{other}'")),
+                data: None,
+            };
+        }
+    };
+    QueryResult {
+        id: q.id,
+        error: None,
+        data,
+    }
+}
+
+/// Configuration summary shown to operators: no secrets, no key locations.
+#[must_use]
+pub fn config_summary(config: &Config) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("engine.id".to_owned(), config.engine.id.clone()),
+        (
+            "allow_live_trading".to_owned(),
+            config.allow_live_trading.to_string(),
+        ),
+        (
+            "cluster.expected_genesis".to_owned(),
+            config.cluster.expected_genesis.clone(),
+        ),
+        (
+            "cluster.block_engine".to_owned(),
+            config.cluster.jito_url.is_some().to_string(),
+        ),
+        (
+            "engine.max_attempts".to_owned(),
+            config.engine.max_attempts.to_string(),
+        ),
+        ("engine.fleet".to_owned(), config.engine.fleet.join(",")),
+    ];
+    for s in &config.strategies {
+        out.push((
+            format!("strategy.{}", s.id),
+            format!(
+                "{:?} wallets {:?} priority {}",
+                s.mode, s.wallets, s.priority
+            ),
+        ));
+    }
+    for w in &config.wallets {
+        out.push((
+            format!("wallet.{}", w.id),
+            format!("{} {:?} max_mode {:?}", w.label, w.role, w.max_mode),
+        ));
+    }
+    let r = &config.risk;
+    out.push(("risk".to_owned(), format!("{r:?}")));
+    out
+}
+
 /// Handle one command envelope.
 pub fn handle_command<S: Syncer>(engine: &mut Engine<S>, payload: &[u8]) -> CommandResult {
     match serde_json::from_slice::<CommandEnvelope>(payload) {
@@ -370,6 +455,14 @@ pub async fn run<D: DataSource>(
 ) -> Result<u64, RunError> {
     let engine_id = started.engine.status().engine_id;
     let (status_subject, command_subject, result_subject) = subjects(&engine_id);
+    let (query_subject, answer_subject) = query_subjects(&engine_id);
+    let mut queries = match &bus {
+        Some(b) => Some(
+            b.subscribe(&query_subject)
+                .map_err(|e| RunError::Source(e.to_string()))?,
+        ),
+        None => None,
+    };
     let mut commands = match &bus {
         Some(b) => Some(
             b.subscribe(&command_subject)
@@ -419,6 +512,19 @@ pub async fn run<D: DataSource>(
                     && let Ok(json) = serde_json::to_vec(&started.engine.status())
                 {
                     let _ = b.publish(&status_subject, json);
+                }
+            }
+            query = async {
+                match queries.as_mut() {
+                    Some(rx) => rx.recv().await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(payload) = query {
+                    let answer = handle_query(&started.engine, &payload);
+                    if let (Some(b), Ok(json)) = (&bus, serde_json::to_vec(&answer)) {
+                        let _ = b.publish(&answer_subject, json);
+                    }
                 }
             }
             cmd = async {

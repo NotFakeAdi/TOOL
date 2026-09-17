@@ -29,6 +29,60 @@ pub struct StrategyView {
     pub effective: String,
     /// Wallets.
     pub wallets: Vec<u32>,
+    /// The strategy's own diagnostics.
+    pub diagnostics: Vec<(String, String)>,
+}
+
+/// A normalized market event, as the feed shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedEntry {
+    /// Slot.
+    pub slot: u64,
+    /// `pool_created`, `swap`, `migration`.
+    pub kind: String,
+    /// Protocol.
+    pub protocol: String,
+    /// Pool.
+    pub pool: Option<String>,
+    /// Base mint, when the event names it.
+    pub mint: Option<String>,
+    /// Trader or creator.
+    pub actor: Option<String>,
+    /// Side for swaps.
+    pub side: Option<String>,
+    /// Base amount (raw) for swaps.
+    pub base: Option<u64>,
+    /// Quote amount (raw) for swaps.
+    pub quote: Option<u64>,
+    /// Transaction signature.
+    pub signature: String,
+}
+
+/// A pool ranked by recent activity, with facts resolved from chain state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolRow {
+    /// Pool.
+    pub pool: String,
+    /// Protocol.
+    pub protocol: String,
+    /// Base mint.
+    pub base_mint: String,
+    /// Quote reserve, raw.
+    pub quote_reserve: u64,
+    /// Base reserve, raw.
+    pub base_reserve: u64,
+    /// Market cap in quote units; `None` when undefined.
+    pub market_cap: Option<String>,
+    /// Swaps in the window.
+    pub swaps: u32,
+    /// Quote volume in the window.
+    pub volume: String,
+    /// Accepts swaps.
+    pub tradable: bool,
+    /// `Yes`, `No`, `Unknown`.
+    pub sellable: String,
+    /// Token-2022 transfer fee bps; `None` unknown.
+    pub transfer_fee_bps: Option<u16>,
 }
 
 /// A wallet.
@@ -159,4 +213,73 @@ pub struct EngineStatus {
     pub analytics: Option<String>,
     /// Prometheus exposition.
     pub metrics: String,
+    /// Recent market events, newest first.
+    pub feed: Vec<FeedEntry>,
+    /// Recent launches, newest first.
+    pub launches: Vec<FeedEntry>,
+    /// Most active pools with resolved facts.
+    pub top_pools: Vec<PoolRow>,
+    /// Pools with activity whose state is not held.
+    pub unresolved_pools: usize,
+    /// Configuration summary (no secrets, no key locations).
+    pub config: Vec<(String, String)>,
+}
+
+/// Token intelligence for one mint. Unknown fields are `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenView {
+    /// Mint.
+    pub mint: String,
+    /// Creator.
+    pub creator: Option<String>,
+    /// Launch slot.
+    pub launched_slot: Option<u64>,
+    /// Holders observed.
+    pub observed_holders: Option<u32>,
+    /// Creator's prior launches observed.
+    pub creator_prior_launches: Option<u32>,
+    /// Of those, migrated.
+    pub creator_prior_migrations: Option<u32>,
+    /// Buys observed.
+    pub buys: Option<u32>,
+    /// Sells observed.
+    pub sells: Option<u32>,
+    /// Top observed holders (address, amount) and their share of observed
+    /// balances in bps.
+    pub top_holders: Option<(Vec<(String, u64)>, u16)>,
+    /// Pools trading it.
+    pub pools: Vec<PoolRow>,
+}
+
+/// Wallet intelligence for one external wallet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletIntelView {
+    /// Wallet.
+    pub wallet: String,
+    /// Trades observed.
+    pub trades: u32,
+    /// Closed round trips.
+    pub closed: u32,
+    /// Wins.
+    pub wins: u32,
+    /// Realized PnL, lamports; `None` before any closed round trip.
+    pub realized_pnl_lamports: Option<String>,
+    /// Win rate bps.
+    pub win_rate_bps: Option<u16>,
+    /// ROI bps.
+    pub roi_bps: Option<i64>,
+    /// Mean hold, slots.
+    pub mean_hold_slots: Option<u64>,
+    /// Last trade slot.
+    pub last_trade_slot: Option<u64>,
+    /// Behaviour class (inferred).
+    pub class: String,
+    /// Protocols by trades.
+    pub protocols: Vec<(String, u32)>,
+    /// Median entry market cap.
+    pub median_entry_market_cap: Option<String>,
+    /// Observed funders: (from, lamports, slot).
+    pub funded_by: Vec<(String, u64, u64)>,
+    /// Inferred cluster id.
+    pub cluster: Option<u64>,
 }

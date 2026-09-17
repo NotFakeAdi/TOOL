@@ -394,6 +394,15 @@ impl Strategy for Sniper {
         self.book.filled(&fill.intent_id);
     }
 
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        let mut out = vec![(
+            "pending_launches".to_owned(),
+            self.pending.len().to_string(),
+        )];
+        out.extend(crate::count_by_name(self.skips.iter().map(|(_, s)| s)));
+        out
+    }
+
     fn on_rejected(&mut self, intent_id: &IntentId, _reason: &str) {
         self.book.rejected(intent_id);
     }

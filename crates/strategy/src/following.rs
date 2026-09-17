@@ -60,6 +60,10 @@ impl Strategy for WalletFollowing {
         }
     }
 
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        vec![("wallets_signalled".to_owned(), self.last.len().to_string())]
+    }
+
     fn on_event(&mut self, event: &MarketEvent, view: &dyn MarketView) -> StrategyOutput {
         let mut out = StrategyOutput::default();
         if self.config.mode == Mode::Off {

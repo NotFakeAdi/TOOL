@@ -250,6 +250,18 @@ async fn a_recorded_session_replays_through_the_process_loop_with_bus_control() 
         s.limits
     );
     assert!(s.audit.iter().any(|a| a.actor == "operator@test"));
+    assert_eq!(s.launches.len(), 1, "the launch is in the feed");
+    assert!(s.config.iter().any(|(k, _)| k == "strategy.sniper"));
+    assert!(
+        !format!("{:?}", s.config).contains("unused"),
+        "no key locations in the summary"
+    );
+    let query = tool_engine::run::handle_query(
+        &started.engine,
+        br#"{"id":"q","kind":"token","key":"4UpLwvdFvmNyEpZDPHuUfDkwckMqvHa92YHABQLapump"}"#,
+    );
+    assert_eq!(query.error, None);
+    assert_eq!(query.data.unwrap()["pools"].as_array().unwrap().len(), 1);
     let metrics = started.metrics.render_prometheus();
     assert!(metrics.contains("tool_events_total{kind=\"paper_fills\"}"));
 }

@@ -452,6 +452,32 @@ impl Strategy for CopyTrader {
     fn on_fill(&mut self, fill: &tool_types::Fill) {
         self.open.remove(&fill.intent_id);
     }
+
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .stats
+            .iter()
+            .map(|(leader, s)| {
+                let b = leader.as_bytes();
+                (
+                    format!("leader.{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3]),
+                    format!(
+                        "observed {} buys {} sells {} copied {} skipped {} max_delay_slots {} mean_delay_x100 {}",
+                        s.observed,
+                        s.buys,
+                        s.sells,
+                        s.copied,
+                        s.skipped,
+                        s.delay_max,
+                        if s.copied == 0 { 0 } else { s.delay_sum * 100 / u64::from(s.copied) }
+                    ),
+                )
+            })
+            .collect();
+        out.push(("leaders".to_owned(), self.leaders.len().to_string()));
+        out.extend(crate::count_by_name(self.skips.iter().map(|(_, s)| s)));
+        out
+    }
 }
 
 #[cfg(test)]

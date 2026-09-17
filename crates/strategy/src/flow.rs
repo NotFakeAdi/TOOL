@@ -290,6 +290,10 @@ impl Strategy for FlowTracker {
         out
     }
 
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        vec![("mints_in_window".to_owned(), self.windows.len().to_string())]
+    }
+
     fn on_tick(&mut self, slot: Slot, _view: &dyn MarketView) -> StrategyOutput {
         self.evict(slot);
         StrategyOutput::default()

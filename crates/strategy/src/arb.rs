@@ -620,6 +620,26 @@ impl Strategy for Arbitrage {
         }
     }
 
+    fn diagnostics(&self) -> Vec<(String, String)> {
+        let mut out = vec![(
+            "last_evaluations".to_owned(),
+            self.evaluations.len().to_string(),
+        )];
+        for (i, e) in self.evaluations.iter().enumerate().take(5) {
+            out.push((
+                format!("evaluation.{i}"),
+                format!(
+                    "input {} gross {:?} charged {:?} decision {:?}",
+                    e.route.input,
+                    e.gross.map(|g| g.gross),
+                    e.cost.as_ref().map(CostEstimate::charged),
+                    e.decision
+                ),
+            ));
+        }
+        out
+    }
+
     fn on_event(&mut self, event: &MarketEvent, view: &dyn MarketView) -> StrategyOutput {
         let mut out = StrategyOutput::default();
         self.evaluations.clear();
