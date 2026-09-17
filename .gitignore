@@ -22,3 +22,7 @@ wallets/
 Thumbs.db
 *.log
 fixtures/raw/
+
+# Recorded transaction fixtures are named by signature, and a base58
+# signature can start with "id"; they are public chain data, not keys.
+!fixtures/mainnet/*/*/tx/*.json
