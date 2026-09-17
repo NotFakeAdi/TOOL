@@ -82,8 +82,29 @@ pub struct QuoteFacts {
     /// The guard limit derived at the requested slippage (min out for
     /// exact-in, max in for exact-out).
     pub guard_limit: u64,
+    /// Protocol fees (LP, protocol, creator, other) the quote pays, in
+    /// `fee_mint` base units. Already reflected in the amounts.
+    pub protocol_fees: u64,
+    /// Mint the protocol fees are denominated in.
+    pub fee_mint: Pubkey,
+    /// Token-2022 transfer fees withheld on input and output. Already
+    /// reflected in the amounts.
+    pub input_transfer_fee: u64,
+    /// See `input_transfer_fee`.
+    pub output_transfer_fee: u64,
     /// Slot of the pool state.
     pub pool_slot: Slot,
+}
+
+/// A position the ledger holds, from chain truth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionFacts {
+    /// Base units held.
+    pub units: u128,
+    /// Remaining cost basis, lamports.
+    pub cost_lamports: u128,
+    /// Slot the oldest open lot was acquired.
+    pub opened_slot: Slot,
 }
 
 /// What intelligence knows about a token. Unknown stays `None`.
@@ -105,4 +126,44 @@ pub struct TokenFacts {
     pub buys: Option<u32>,
     /// Sells observed.
     pub sells: Option<u32>,
+}
+
+/// How a wallet behaves, inferred from observed trades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WalletClass {
+    /// Buys in the first slots of launches.
+    Sniper,
+    /// Enters and exits within a few slots.
+    Scalper,
+    /// Holds for long periods.
+    Holder,
+    /// Trades both sides of the same pool in one slot.
+    Arbitrageur,
+    /// Too few trades to say.
+    Undetermined,
+}
+
+/// What the wallet graph knows about an external wallet, from observed
+/// trades only. Counts cover the observation window, not the wallet's life.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletFacts {
+    /// The wallet.
+    pub wallet: Pubkey,
+    /// Trades observed.
+    pub trades: u32,
+    /// Round trips closed (sells matched against observed buys).
+    pub closed: u32,
+    /// Closed round trips with a gain.
+    pub wins: u32,
+    /// Realized PnL in lamports over closed round trips of SOL-quoted
+    /// trades; `None` before any closed round trip.
+    pub realized_pnl_lamports: Option<i128>,
+    /// Lamports spent on the observed buys that closed.
+    pub closed_cost_lamports: u128,
+    /// Mean hold, slots, over closed round trips.
+    pub mean_hold_slots: Option<u64>,
+    /// Slot of the latest trade.
+    pub last_trade_slot: Option<Slot>,
+    /// Behaviour, inferred.
+    pub class: WalletClass,
 }

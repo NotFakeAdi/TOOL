@@ -1,7 +1,7 @@
 //! What a strategy is allowed to produce: an intent. Never a transaction,
 //! never a signature, never a submission.
 
-use crate::amount::Amount;
+use crate::amount::{Amount, Lamports};
 use crate::ids::{IntentId, Pubkey, Slot, StrategyId, WalletId};
 
 /// Trade direction.
@@ -65,4 +65,22 @@ pub struct SwapIntent {
     pub max_slippage_bps: u16,
     /// Slot the triggering event belonged to.
     pub trigger_slot: Slot,
+    /// Most this trade may pay in base + priority fees. Risk caps it again.
+    pub fee_cap: Lamports,
+    /// Most this trade may pay in tips. Risk caps it again.
+    pub tip_cap: Lamports,
+    /// Set when this intent is one leg of an all-or-nothing group.
+    pub group: Option<LegOf>,
+}
+
+/// Membership of an atomic group: every leg executes in one transaction or
+/// one bundle, or none does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegOf {
+    /// Group identity, shared by every leg.
+    pub group: IntentId,
+    /// Position of this leg in execution order.
+    pub index: u8,
+    /// Number of legs.
+    pub count: u8,
 }

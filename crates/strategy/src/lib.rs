@@ -14,9 +14,20 @@
 
 pub mod arb;
 pub mod common;
+pub mod copy;
+pub mod flow;
+pub mod following;
+pub mod launch;
+pub mod momentum;
+pub mod sniper;
+#[cfg(test)]
+mod test_view;
 
 use thiserror::Error;
-use tool_types::{Certainty, Fill, IntentId, Pubkey, Slot, StrategyId, SwapIntent, WalletId};
+use tool_types::{
+    Certainty, Fill, IntentId, PoolFacts, PositionFacts, Pubkey, QuoteFacts, Side, Slot,
+    StrategyId, SwapIntent, TokenFacts, WalletFacts, WalletId,
+};
 
 /// The strategy families the framework supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,15 +218,73 @@ impl StrategyOutput {
 
 /// A read-only view of the market a strategy may consult.
 ///
-/// Phase 0 defines the shape; the pool and position accessors arrive with the
-/// adapters (Phase 2) and the ledger (Phase 4).
+/// Everything here is a fact the engine resolved from chain state, the
+/// ledger or intelligence. Accessors return `None` when the fact is not
+/// known; a strategy must treat unknown as a reason not to act, never as
+/// zero. The defaults return `None`, so a view that cannot answer says so.
 pub trait MarketView {
     /// The slot the engine currently believes is current.
     fn slot(&self) -> Slot;
 
-    /// Whether we hold a position in a mint. Used by exit logic and by copy
-    /// trading, which must not mirror a sell it cannot make.
+    /// Whether any wallet holds a position in a mint.
     fn holds_position(&self, mint: &Pubkey) -> bool;
+
+    /// Slots between the newest slot the cluster has produced and the newest
+    /// slot ingest has delivered. `None` when not measured.
+    fn stream_lag_slots(&self) -> Option<u64> {
+        None
+    }
+
+    /// Facts for a pool.
+    fn pool(&self, _pool: &Pubkey) -> Option<PoolFacts> {
+        None
+    }
+
+    /// Resolved pools trading a mint.
+    fn pools_for_mint(&self, _mint: &Pubkey) -> Vec<PoolFacts> {
+        Vec::new()
+    }
+
+    /// An exact-in quote against current state, with the guard at
+    /// `slippage_bps`.
+    fn quote(
+        &self,
+        _pool: &Pubkey,
+        _side: Side,
+        _amount_in: u64,
+        _slippage_bps: u16,
+    ) -> Option<QuoteFacts> {
+        None
+    }
+
+    /// What intelligence knows about a token.
+    fn token(&self, mint: &Pubkey) -> TokenFacts {
+        TokenFacts {
+            mint: *mint,
+            ..TokenFacts::default()
+        }
+    }
+
+    /// A wallet's position in a mint, from the ledger.
+    fn position(&self, _wallet: WalletId, _mint: &Pubkey) -> Option<PositionFacts> {
+        None
+    }
+
+    /// What the wallet graph knows about an external wallet.
+    fn wallet(&self, _wallet: &Pubkey) -> Option<WalletFacts> {
+        None
+    }
+
+    /// The cluster an external wallet belongs to, when the graph infers one.
+    fn wallet_cluster(&self, _wallet: &Pubkey) -> Option<u64> {
+        None
+    }
+
+    /// Lamports of rent a trade in `mint` must deposit for `wallet`'s token
+    /// accounts: `Some(0)` when they exist, `None` when unknown.
+    fn token_account_rent(&self, _wallet: WalletId, _mint: &Pubkey) -> Option<u64> {
+        None
+    }
 }
 
 /// A strategy.
@@ -262,7 +331,7 @@ pub trait Strategy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tool_types::{Amount, Guard, Side};
+    use tool_types::{Amount, Guard};
 
     struct NoView;
     impl MarketView for NoView {
@@ -297,6 +366,9 @@ mod tests {
             guard: Guard::MinOut(Amount::new(900, 6)),
             max_slippage_bps: 300,
             trigger_slot: Slot(1),
+            fee_cap: tool_types::Lamports::new(100_000),
+            tip_cap: tool_types::Lamports::ZERO,
+            group: None,
         }
     }
 

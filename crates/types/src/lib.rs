@@ -23,6 +23,9 @@ pub use event::{
     EventKey, EventKind, EventProvenance, MarketEvent, MarketPayload, ProtocolId, SourceId,
 };
 pub use ids::{IntentId, Pubkey, Signature, Slot, StrategyId, WalletId};
-pub use intent::{Fill, Guard, Side, SwapIntent};
-pub use market::{PoolFacts, QuoteFacts, SwapAmount, TokenFacts, Tristate};
+pub use intent::{Fill, Guard, LegOf, Side, SwapIntent};
+pub use market::{
+    PoolFacts, PositionFacts, QuoteFacts, SwapAmount, TokenFacts, Tristate, WalletClass,
+    WalletFacts,
+};
 pub use mode::Mode;

@@ -810,6 +810,10 @@ pub fn quote_facts(
         amount_in: quote.amount_in.raw(),
         amount_out: quote.amount_out.raw(),
         guard_limit,
+        protocol_fees: quote.fees.lp + quote.fees.protocol + quote.fees.creator + quote.fees.other,
+        fee_mint: quote.fees.mint,
+        input_transfer_fee: quote.fees.input_transfer_fee,
+        output_transfer_fee: quote.fees.output_transfer_fee,
         pool_slot: quote.pool_slot,
     };
     Ok((quote, facts))
