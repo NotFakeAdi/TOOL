@@ -9,8 +9,10 @@ publish = false
 workspace = true
 
 [dependencies]
+async-nats.workspace = true
+futures.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

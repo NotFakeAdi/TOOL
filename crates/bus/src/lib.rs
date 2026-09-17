@@ -1,10 +1,11 @@
 //! The event bus abstraction, plus an in-process implementation.
 //!
-//! The in-process bus is what tests and single-process deployments use. A NATS
-//! implementation lands when a second process exists (Phase 4+); the trait is
-//! here so nothing has to change when it does.
+//! The in-process bus is what tests and single-process deployments use;
+//! [`nats::NatsBus`] carries the same subjects between processes.
 //!
 //! The bus is never in the trading decision path: it carries facts outward.
+
+pub mod nats;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -25,6 +26,9 @@ pub enum BusError {
     /// The bus was poisoned by a panicking writer.
     #[error("bus lock poisoned")]
     Poisoned,
+    /// The transport failed.
+    #[error("bus transport: {0}")]
+    Transport(String),
     /// Subject did not match the allowed grammar.
     #[error("invalid subject '{0}'")]
     InvalidSubject(String),
@@ -68,7 +72,7 @@ impl InProcBus {
         }
     }
 
-    fn validate(subject: &str) -> Result<(), BusError> {
+    pub(crate) fn validate(subject: &str) -> Result<(), BusError> {
         let body = subject.strip_suffix('*').unwrap_or(subject);
         let ok = !subject.is_empty()
             && body

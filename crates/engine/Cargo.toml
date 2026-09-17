@@ -17,6 +17,9 @@ mainnet-live = []
 tool-adapters.workspace = true
 tool-alerts.workspace = true
 tool-blockhash.workspace = true
+tool-bus.workspace = true
+tool-config.workspace = true
+tool-ingest.workspace = true
 tool-chain-state.workspace = true
 tool-chain-tx.workspace = true
 tool-errors.workspace = true
@@ -39,7 +42,9 @@ blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "signal"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
 base64.workspace = true
 tool-chain-state.workspace = true

@@ -6,6 +6,7 @@
 //! - `live` mode requires an explicit acknowledgement in addition to the
 //!   mode itself, so no single edit can start real trading.
 
+pub mod engine;
 pub mod secret;
 
 use std::collections::BTreeSet;
@@ -13,6 +14,11 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use thiserror::Error;
 
+pub use engine::{
+    ArbParams, BusSection, ClusterSection, CopyParams, EngineSection, ExecParams, ExitParams,
+    FlowParams, FollowingParams, LaunchParams, LeaderParams, MetricsSection, MomentumParams,
+    SniperParams, SourceSection, StrategyParams,
+};
 pub use secret::{Redacted, SecretRef};
 
 /// Trading mode for a strategy. Default is [`Mode::Off`].
@@ -63,8 +69,22 @@ pub struct WalletConfig {
     pub label: String,
     /// What it may be used for.
     pub role: WalletRole,
-    /// Where its key lives.
+    /// Where its key lives: `store_path` is the keystore file, `entry_id` the
+    /// key's label in it.
     pub key: SecretRef,
+    /// Highest mode trades from this wallet may run in.
+    #[serde(default)]
+    pub max_mode: Mode,
+    /// The public address, required for wallets that trade without a loaded
+    /// key (paper and simulate); checked against the key when one is loaded.
+    pub address: Option<String>,
+    /// Queue depth before approvals are refused.
+    #[serde(default = "default_queue")]
+    pub max_queue: usize,
+}
+
+const fn default_queue() -> usize {
+    4
 }
 
 /// Risk limits, all denominated in lamports or plain counts.
@@ -91,6 +111,20 @@ pub struct RiskConfig {
     pub sol_balance_floor: u64,
     /// Maximum simultaneous open positions.
     pub max_open_positions: u32,
+    /// Maximum exposure per mint, in lamports.
+    pub max_exposure_per_mint: u64,
+    /// Maximum exposure per strategy, in lamports.
+    pub max_exposure_per_strategy: u64,
+    /// Maximum open reservations.
+    pub max_open_reservations: u32,
+    /// Daily fee and tip spend cap, in lamports.
+    pub daily_fee_tip_cap: u64,
+    /// Entries per strategy within the rate window.
+    pub max_trades_per_window: u32,
+    /// Rate window, slots.
+    pub rate_window_slots: u64,
+    /// Largest fee+tip share of notional, bps.
+    pub max_cost_bps: u32,
 }
 
 /// A strategy entry.
@@ -104,6 +138,11 @@ pub struct StrategyConfig {
     pub mode: Mode,
     /// Wallet ids this strategy may use.
     pub wallets: Vec<u32>,
+    /// Ranking priority when strategies compete (higher first).
+    #[serde(default)]
+    pub priority: u32,
+    /// Family and parameters.
+    pub params: StrategyParams,
 }
 
 /// Execution policy selection. The named policy is resolved at startup.
@@ -132,6 +171,16 @@ pub struct Config {
     pub strategies: Vec<StrategyConfig>,
     /// Execution policy selection.
     pub execution: ExecutionConfig,
+    /// Engine process.
+    pub engine: EngineSection,
+    /// Cluster.
+    pub cluster: ClusterSection,
+    /// Market data.
+    pub source: SourceSection,
+    /// Message bus.
+    pub bus: BusSection,
+    /// Metrics endpoint.
+    pub metrics: Option<MetricsSection>,
 }
 
 /// Why a configuration was rejected.
@@ -273,14 +322,52 @@ max_tip_per_tx = 2_000_000
 daily_loss_stop = 100_000_000
 sol_balance_floor = 50_000_000
 max_open_positions = 5
+max_exposure_per_mint = 100_000_000
+max_exposure_per_strategy = 250_000_000
+max_open_reservations = 5
+daily_fee_tip_cap = 50_000_000
+max_trades_per_window = 6
+rate_window_slots = 150
+max_cost_bps = 500
 
 [[strategies]]
 id = "sniper-1"
 mode = "paper"
 wallets = [1]
 
+[strategies.params]
+kind = "launch"
+observe_slots = 5
+min_buyers = 2
+min_buy_volume = 1000
+reject_creator_sells = true
+max_tracked = 100
+
 [execution]
 policy = "default-v1"
+
+[engine]
+id = "engine-a"
+data_dir = "/var/lib/tool"
+keystore_passphrase_env = "TOOL_KEYSTORE_PASSPHRASE"
+max_attempts = 2
+queue_ttl_slots = 50
+stuck_slots = 1500
+reconcile_every_slots = 150
+paper_balance = 1_000_000_000
+execution_units = 300_000
+typical_priority_fee = 10_000
+
+[cluster]
+rpc_url = "https://api.devnet.solana.com"
+expected_genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+
+[source]
+kind = "replay"
+path = "/var/lib/tool/recording.jsonl"
+
+[bus]
+kind = "none"
 "#;
 
     #[test]
@@ -384,6 +471,27 @@ policy = "default-v1"
         assert!(matches!(
             Config::load_str(&text),
             Err(ConfigError::DuplicateId { .. })
+        ));
+    }
+
+    #[test]
+    fn strategy_parameters_are_typed_and_strict() {
+        let config = Config::load_str(VALID).unwrap();
+        assert!(matches!(
+            config.strategies[0].params,
+            StrategyParams::Launch(_)
+        ));
+        let text = VALID.replace("max_tracked = 100", "max_tracked = 100\nmax_trackd = 3");
+        assert!(Config::load_str(&text).is_err(), "unknown parameter");
+        let text = VALID.replace("kind = \"launch\"", "kind = \"lottery\"");
+        assert!(Config::load_str(&text).is_err(), "unknown family");
+        let text = VALID.replace(
+            "[bus]\nkind = \"none\"",
+            "[bus]\nkind = \"nats\"\nurl = \"nats://127.0.0.1:4222\"",
+        );
+        assert!(matches!(
+            Config::load_str(&text).unwrap().bus,
+            BusSection::Nats { .. }
         ));
     }
 

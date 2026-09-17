@@ -436,6 +436,27 @@ impl<S: Syncer> Engine<S> {
     /// A normalized event.
     pub fn on_market_event(&mut self, event: &MarketEvent) {
         let start = Instant::now();
+        // Events delivered already decoded (recordings, other sources) still
+        // teach the state which pool trades which mint.
+        if let tool_types::MarketPayload::PoolCreated {
+            protocol,
+            pool,
+            base_mint,
+            quote_mint,
+            ..
+        } = &event.payload
+        {
+            self.state.register_pool(
+                *pool,
+                tool_market::state::PoolEntry {
+                    protocol: *protocol,
+                    base_mint: *base_mint,
+                    quote_mint: *quote_mint,
+                    first_seen: event.provenance.slot,
+                },
+            );
+            self.state.intel.observe(event);
+        }
         let mut signals = Vec::new();
         let modes: Vec<Mode> = self.specs.iter().map(|s| self.mode(&s.id)).collect();
         let outputs: Vec<(usize, StrategyOutput)> = {

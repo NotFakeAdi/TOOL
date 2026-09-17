@@ -9,12 +9,14 @@
 //! No network or database round trip sits between stages; the cluster is
 //! touched only to fetch a blockhash, simulate, submit and confirm.
 
+pub mod assemble;
 pub mod book;
 pub mod builder;
 pub mod control;
 pub mod engine;
 pub mod gate;
 pub mod rpc_cluster;
+pub mod run;
 pub mod status;
 pub mod wallets;
 

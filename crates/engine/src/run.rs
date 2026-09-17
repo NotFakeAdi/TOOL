@@ -1,0 +1,509 @@
+//! The engine process: startup, the event loop, the control plane and the
+//! metrics endpoint.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tool_bus::Bus;
+use tool_chain_state::AccountRecord;
+use tool_config::Config;
+use tool_execution::DefaultV1Submission;
+use tool_fees::{Congestion, TieredFeePolicy, Urgency};
+use tool_ingest::{DataSource, IngestEvent};
+use tool_journal::{FileJournal, FileSyncer, Syncer};
+use tool_market::state::MarketState;
+use tool_metrics::Metrics;
+use tool_rpc::{Commitment, HttpTransport, SolanaRpc};
+use tool_signer::{Keystore, LocalSigner, RateLimit};
+use tool_txfmt::V0Format;
+use tool_types::{Lamports, Mode, Pubkey, Slot};
+use tool_wallet_graph::GraphConfig;
+
+use crate::assemble::{self, AssembleError};
+use crate::control::Command;
+use crate::engine::{Cluster, Engine, EngineConfig, EngineParts};
+use crate::gate::{Cluster as ClusterId, LiveGate};
+use crate::rpc_cluster::RpcCluster;
+use crate::wallets::{FileLease, LeaseGuard, partition};
+
+/// Why the engine cannot start or stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// Configuration.
+    #[error("configuration: {0}")]
+    Config(String),
+    /// Assembly.
+    #[error(transparent)]
+    Assemble(#[from] AssembleError),
+    /// The cluster is not the configured one.
+    #[error("cluster genesis {found} does not match expected {expected}")]
+    WrongCluster {
+        /// Reported.
+        found: String,
+        /// Configured.
+        expected: String,
+    },
+    /// Keys.
+    #[error("keys: {0}")]
+    Keys(String),
+    /// Leases.
+    #[error("lease: {0}")]
+    Lease(String),
+    /// Journal.
+    #[error("journal: {0}")]
+    Journal(String),
+    /// Network.
+    #[error("rpc: {0}")]
+    Rpc(String),
+    /// Source.
+    #[error("source: {0}")]
+    Source(String),
+}
+
+/// A command as it travels on the bus.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandEnvelope {
+    /// Correlation id.
+    pub id: String,
+    /// Authenticated actor (set by the API, never by the operator).
+    pub actor: String,
+    /// The command.
+    pub command: Command,
+}
+
+/// A command's result.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandResult {
+    /// Correlation id.
+    pub id: String,
+    /// Accepted.
+    pub ok: bool,
+    /// Outcome message.
+    pub message: String,
+}
+
+/// Bus subjects for an engine.
+#[must_use]
+pub fn subjects(engine_id: &str) -> (String, String, String) {
+    (
+        format!("tool.engine.{engine_id}.status"),
+        format!("tool.engine.{engine_id}.command"),
+        format!("tool.engine.{engine_id}.result"),
+    )
+}
+
+/// A started engine and what it holds.
+pub struct Started {
+    /// The engine.
+    pub engine: Engine<FileSyncer>,
+    /// The cluster, unless offline.
+    pub cluster: Option<RpcCluster>,
+    /// Wallet leases, held for the process lifetime.
+    pub leases: Vec<LeaseGuard>,
+    /// Metrics.
+    pub metrics: Arc<Metrics>,
+    /// Data directory.
+    pub data_dir: PathBuf,
+    /// Recovered (resumed, abandoned) attempts.
+    pub recovered: (usize, usize),
+}
+
+/// Build the engine from configuration: cluster identity, leases, keys,
+/// journal recovery. `offline` skips the cluster and permits paper only.
+///
+/// # Errors
+/// [`RunError`].
+#[allow(clippy::too_many_lines, reason = "startup is one ordered checklist")]
+pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
+    let plan = assemble::plan(config)?;
+    let data_dir = PathBuf::from(&config.engine.data_dir);
+    std::fs::create_dir_all(&data_dir).map_err(|e| RunError::Config(e.to_string()))?;
+    let metrics = Arc::new(Metrics::new());
+
+    let (cluster, cluster_id) = if offline {
+        if plan.strategies.iter().any(|s| s.configured > Mode::Paper) {
+            return Err(RunError::Config(
+                "offline runs permit paper strategies only".into(),
+            ));
+        }
+        (None, ClusterId::Other("offline".into()))
+    } else {
+        let rpc = SolanaRpc::new(
+            Arc::new(HttpTransport::new(Duration::from_secs(20))),
+            &config.cluster.rpc_url,
+        );
+        let genesis = rpc
+            .genesis_hash()
+            .map_err(|e| RunError::Rpc(e.to_string()))?;
+        if genesis != config.cluster.expected_genesis {
+            return Err(RunError::WrongCluster {
+                found: genesis,
+                expected: config.cluster.expected_genesis.clone(),
+            });
+        }
+        let jito = config.cluster.jito_url.as_ref().map(|url| {
+            tool_rpc::JitoClient::new(
+                Arc::new(HttpTransport::new(Duration::from_secs(20))),
+                url,
+                format!("{url}/api/v1/bundles/tip_floor"),
+            )
+        });
+        (
+            Some(RpcCluster { rpc, jito }),
+            ClusterId::from_genesis(&genesis),
+        )
+    };
+
+    // Ownership: this engine's partition, each wallet leased exclusively.
+    let lease = FileLease::new(data_dir.join("leases"));
+    let mut leases = Vec::new();
+    let mut specs = Vec::new();
+    let needs_keys = plan.strategies.iter().any(|s| s.configured == Mode::Live);
+    let passphrase = std::env::var(&config.engine.keystore_passphrase_env).ok();
+    let mut keys = Vec::new();
+    for (mut spec, store, label) in plan.wallets {
+        if !config.engine.fleet.is_empty() {
+            let mine = config
+                .engine
+                .fleet
+                .iter()
+                .position(|e| *e == config.engine.id);
+            if partition(&spec.pubkey, &config.engine.fleet) != mine {
+                continue;
+            }
+        }
+        if needs_keys && spec.max_mode == Mode::Live {
+            let passphrase = passphrase.as_deref().ok_or_else(|| {
+                RunError::Keys(format!(
+                    "{} is not set",
+                    config.engine.keystore_passphrase_env
+                ))
+            })?;
+            let store = Keystore::open(&store).map_err(|e| RunError::Keys(e.to_string()))?;
+            let mut unlocked = store
+                .unlock(passphrase, &[label.as_str()])
+                .map_err(|e| RunError::Keys(e.to_string()))?;
+            let key = unlocked.remove(0);
+            if spec.pubkey != Pubkey::default() && spec.pubkey != key.pubkey() {
+                return Err(RunError::Keys(format!(
+                    "wallet {} address does not match keystore entry {label}",
+                    spec.id.0
+                )));
+            }
+            spec.pubkey = key.pubkey();
+            keys.push(key);
+        } else if spec.pubkey == Pubkey::default() {
+            return Err(RunError::Config(format!(
+                "wallet {} needs an address (it loads no key)",
+                spec.id.0
+            )));
+        }
+        leases.push(
+            lease
+                .acquire(&spec.pubkey, &config.engine.id)
+                .map_err(|e| RunError::Lease(e.to_string()))?,
+        );
+        specs.push(spec);
+    }
+
+    let journal_path = data_dir.join("journal.bin");
+    let recovery = if journal_path.exists() {
+        Some(
+            FileJournal::<FileSyncer>::scan(&journal_path)
+                .map_err(|e| RunError::Journal(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let journal = FileJournal::open(&journal_path, FileSyncer)
+        .map_err(|e| RunError::Journal(e.to_string()))?;
+    let signer = (!keys.is_empty()).then(|| {
+        LocalSigner::new(
+            keys,
+            RateLimit {
+                max_signatures: 20,
+                window_slots: 150,
+            },
+            Some(data_dir.join("KILL")),
+        )
+    });
+
+    let state = MarketState::new(
+        GraphConfig {
+            funding_link_lamports: 1_000_000_000,
+            co_trade_link: 3,
+            snipe_window_slots: 5,
+            scalp_hold_slots: 150,
+            hold_slots: 216_000,
+            min_closed_to_classify: 5,
+        },
+        vec![tool_adapters::keys::WSOL_MINT],
+    );
+    let mut engine = Engine::new(EngineParts {
+        config: EngineConfig {
+            engine_id: config.engine.id.clone(),
+            max_attempts: config.engine.max_attempts,
+            queue_ttl_slots: config.engine.queue_ttl_slots,
+            stuck_slots: config.engine.stuck_slots,
+            fee: crate::builder::FeeInputs {
+                urgency: Urgency::Normal,
+                congestion: Congestion {
+                    typical_priority_fee: Lamports::new(config.engine.typical_priority_fee),
+                },
+                execution_units: config.engine.execution_units,
+            },
+            tip_accounts: Vec::new(),
+            paper_balance: config.engine.paper_balance,
+            reconcile_every_slots: config.engine.reconcile_every_slots,
+            alert_thresholds: tool_alerts::Thresholds::default(),
+            alert_log: Some(data_dir.join("alerts.jsonl")),
+            audit_log: Some(data_dir.join("audit.jsonl")),
+        },
+        state,
+        strategies: plan.strategies,
+        limits: plan.limits,
+        priorities: plan.priorities,
+        wallets: specs.clone(),
+        journal,
+        signer,
+        format: Box::new(V0Format),
+        fees: Box::new(TieredFeePolicy::default()),
+        submission: Box::new(DefaultV1Submission),
+        gate: LiveGate::new(config.allow_live_trading, cluster_id, data_dir.join("ARM")),
+        metrics: metrics.clone(),
+    });
+    let recovered = match recovery {
+        Some(r) => engine.recover(&r.records).map_err(RunError::Journal)?,
+        None => (0, 0),
+    };
+    if let Some(c) = &cluster {
+        for spec in &specs {
+            engine
+                .open_live_wallet(spec.id, c)
+                .map_err(|e| RunError::Rpc(e.to_string()))?;
+        }
+    }
+    Ok(Started {
+        engine,
+        cluster,
+        leases,
+        metrics,
+        data_dir,
+        recovered,
+    })
+}
+
+/// Apply one ingest event.
+pub fn apply<S: Syncer>(engine: &mut Engine<S>, event: IngestEvent) -> Option<Slot> {
+    match event {
+        IngestEvent::Account(u) => {
+            engine.on_account(AccountRecord {
+                pubkey: u.pubkey,
+                owner: u.owner,
+                lamports: u.lamports,
+                data: u.data,
+                slot: u.slot,
+                write_version: u.write_version,
+                executable: u.executable,
+            });
+            None
+        }
+        IngestEvent::Transaction(view) => {
+            if let Some(tx) = view.transaction {
+                engine.on_transaction(&tx, view.certainty, 0);
+            }
+            None
+        }
+        IngestEvent::Slot { slot } | IngestEvent::BlockMeta { slot, .. } => {
+            engine.on_slot(slot);
+            Some(slot)
+        }
+        IngestEvent::Market(event) => {
+            engine.on_market_event(&event);
+            None
+        }
+    }
+}
+
+/// Refresh subscribed accounts over RPC (pool state for pools discovered
+/// after the stream subscription was made).
+pub fn refresh_accounts<S: Syncer>(engine: &mut Engine<S>, cluster: &RpcCluster) -> usize {
+    let keys: Vec<Pubkey> = engine.state.subscriptions().into_iter().collect();
+    let mut applied = 0;
+    for chunk in keys.chunks(100) {
+        let Ok((slot, accounts)) = cluster.rpc.multiple_accounts(chunk, Commitment::Confirmed)
+        else {
+            continue;
+        };
+        for (k, a) in chunk.iter().zip(accounts) {
+            if let Some(a) = a {
+                engine.on_account(AccountRecord {
+                    pubkey: *k,
+                    owner: a.owner,
+                    lamports: a.lamports,
+                    data: a.data.into(),
+                    slot,
+                    write_version: u64::MAX,
+                    executable: a.executable,
+                });
+                applied += 1;
+            }
+        }
+        engine.on_slot(slot);
+    }
+    applied
+}
+
+/// Handle one command envelope.
+pub fn handle_command<S: Syncer>(engine: &mut Engine<S>, payload: &[u8]) -> CommandResult {
+    match serde_json::from_slice::<CommandEnvelope>(payload) {
+        Ok(env) => match engine.command(env.command, &env.actor) {
+            Ok(message) => CommandResult {
+                id: env.id,
+                ok: true,
+                message,
+            },
+            Err(e) => CommandResult {
+                id: env.id,
+                ok: false,
+                message: e.to_string(),
+            },
+        },
+        Err(e) => CommandResult {
+            id: String::new(),
+            ok: false,
+            message: format!("malformed command: {e}"),
+        },
+    }
+}
+
+/// Run until the source ends or `stop` resolves.
+///
+/// # Errors
+/// [`RunError::Source`].
+pub async fn run<D: DataSource>(
+    started: &mut Started,
+    source: &mut D,
+    bus: Option<Arc<dyn Bus>>,
+    refresh_every_slots: u64,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<u64, RunError> {
+    let engine_id = started.engine.status().engine_id;
+    let (status_subject, command_subject, result_subject) = subjects(&engine_id);
+    let mut commands = match &bus {
+        Some(b) => Some(
+            b.subscribe(&command_subject)
+                .map_err(|e| RunError::Source(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let mut status_timer = tokio::time::interval(Duration::from_millis(1_000));
+    let mut tick_timer = tokio::time::interval(Duration::from_millis(400));
+    tokio::pin!(stop);
+    let mut events = 0u64;
+    let mut last_tick = Slot(0);
+    let mut last_refresh = Slot(0);
+    let mut source_done = false;
+    loop {
+        tokio::select! {
+            () = &mut stop => break,
+            next = source.next(), if !source_done => {
+                match next {
+                    Ok(Some(event)) => {
+                        events += 1;
+                        if let Some(slot) = apply(&mut started.engine, event)
+                            && slot > last_tick
+                        {
+                            last_tick = slot;
+                            started.engine.tick(slot, started.cluster.as_ref().map(|c| c as &dyn Cluster));
+                        }
+                    }
+                    // A finished source leaves the control plane running until stopped.
+                    Ok(None) => source_done = true,
+                    Err(e) => return Err(RunError::Source(e.to_string())),
+                }
+            }
+            _ = tick_timer.tick() => {
+                let slot = started.engine.state.slot();
+                if let Some(c) = &started.cluster
+                    && refresh_every_slots > 0
+                    && slot.0.saturating_sub(last_refresh.0) >= refresh_every_slots
+                {
+                    refresh_accounts(&mut started.engine, c);
+                    last_refresh = slot;
+                }
+                started.engine.tick(started.engine.state.slot(), started.cluster.as_ref().map(|c| c as &dyn Cluster));
+            }
+            _ = status_timer.tick() => {
+                if let Some(b) = &bus
+                    && let Ok(json) = serde_json::to_vec(&started.engine.status())
+                {
+                    let _ = b.publish(&status_subject, json);
+                }
+            }
+            cmd = async {
+                match commands.as_mut() {
+                    Some(rx) => rx.recv().await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(payload) = cmd {
+                    let result = handle_command(&mut started.engine, &payload);
+                    if let (Some(b), Ok(json)) = (&bus, serde_json::to_vec(&result)) {
+                        let _ = b.publish(&result_subject, json);
+                    }
+                }
+            }
+        }
+    }
+    // Final status for observers.
+    if let Some(b) = &bus
+        && let Ok(json) = serde_json::to_vec(&started.engine.status())
+    {
+        let _ = b.publish(&status_subject, json);
+    }
+    Ok(events)
+}
+
+/// Serve `GET /metrics` on `listen` from a background thread.
+///
+/// # Errors
+/// I/O when the address cannot be bound.
+pub fn serve_metrics(listen: &str, metrics: Arc<Metrics>) -> std::io::Result<std::net::SocketAddr> {
+    let listener = TcpListener::bind(listen)?;
+    let addr = listener.local_addr()?;
+    std::thread::Builder::new().name("metrics".into()).spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if request.starts_with("GET /metrics ") {
+                ("200 OK", metrics.render_prometheus())
+            } else {
+                ("404 Not Found", String::new())
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    })?;
+    Ok(addr)
+}
+
+/// Load configuration from a file.
+///
+/// # Errors
+/// [`RunError::Config`].
+pub fn load_config(path: &Path) -> Result<Config, RunError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| RunError::Config(format!("{}: {e}", path.display())))?;
+    Config::load_str(&text).map_err(|e| RunError::Config(e.to_string()))
+}
