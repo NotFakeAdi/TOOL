@@ -384,6 +384,83 @@ impl SolanaRpc {
             .map_err(|e| RpcError::malformed(M, e.to_string()))
     }
 
+    /// `getSignaturesForAddress`: newest first, at most `limit` (≤ 1000).
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    pub fn signatures_for_address(
+        &self,
+        address: &Pubkey,
+        limit: usize,
+        commitment: Commitment,
+    ) -> Result<Vec<(Signature, Slot, bool)>, RpcError> {
+        const M: &str = "getSignaturesForAddress";
+        let r = self.call(
+            M,
+            json!([tool_chain_tx::pubkey_to_base58(address), { "limit": limit.min(1_000), "commitment": commitment.as_str() }]),
+        )?;
+        r.as_array()
+            .ok_or_else(|| RpcError::malformed(M, "result is not an array"))?
+            .iter()
+            .map(|e| {
+                let sig = tool_chain_tx::signature_from_base58(
+                    e["signature"].as_str().unwrap_or_default(),
+                )
+                .map_err(|err| RpcError::malformed(M, err.to_string()))?;
+                Ok((
+                    sig,
+                    Slot(u64_of(M, &e["slot"], "slot")?),
+                    e["err"].is_null(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Token accounts owned by `owner` under `program`: (account, mint,
+    /// amount), decoded from base64 account data.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    pub fn token_accounts_by_owner(
+        &self,
+        owner: &Pubkey,
+        program: &Pubkey,
+        commitment: Commitment,
+    ) -> Result<(Slot, Vec<(Pubkey, Pubkey, u64)>), RpcError> {
+        const M: &str = "getTokenAccountsByOwner";
+        let r = self.call(
+            M,
+            json!([
+                tool_chain_tx::pubkey_to_base58(owner),
+                { "programId": tool_chain_tx::pubkey_to_base58(program) },
+                { "encoding": "base64", "commitment": commitment.as_str() }
+            ]),
+        )?;
+        let accounts = r["value"]
+            .as_array()
+            .ok_or_else(|| RpcError::malformed(M, "value is not an array"))?
+            .iter()
+            .map(|e| {
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(e["account"]["data"][0].as_str().unwrap_or_default())
+                    .map_err(|_| RpcError::malformed(M, "account data is not base64"))?;
+                if data.len() < 72 {
+                    return Err(RpcError::malformed(
+                        M,
+                        "token account shorter than 72 bytes",
+                    ));
+                }
+                let mint = Pubkey::new(data[0..32].try_into().unwrap_or([0; 32]));
+                let amount = u64::from_le_bytes(data[64..72].try_into().unwrap_or([0; 8]));
+                Ok((key(M, &e["pubkey"], "pubkey")?, mint, amount))
+            })
+            .collect::<Result<Vec<_>, RpcError>>()?;
+        Ok((
+            Slot(u64_of(M, &r["context"]["slot"], "context.slot")?),
+            accounts,
+        ))
+    }
+
     /// `getGenesisHash`, used to refuse talking to the wrong cluster.
     ///
     /// # Errors

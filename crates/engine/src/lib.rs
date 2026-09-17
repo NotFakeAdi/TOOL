@@ -14,6 +14,7 @@ pub mod builder;
 pub mod control;
 pub mod engine;
 pub mod gate;
+pub mod rpc_cluster;
 pub mod status;
 pub mod wallets;
 
