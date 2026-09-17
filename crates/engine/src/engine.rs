@@ -218,6 +218,7 @@ pub struct Engine<S: Syncer> {
     /// Next attempt number for intents re-planned after expiry.
     next_attempt: BTreeMap<IntentId, u32>,
     bundler: tool_execution::bundle::Bundler,
+    paper_accounts: std::collections::BTreeSet<Pubkey>,
     feed: VecDeque<FeedEntry>,
     launches: VecDeque<FeedEntry>,
     scanner: tool_scanner::Scanner,
@@ -425,6 +426,7 @@ impl<S: Syncer> Engine<S> {
             disk_used_bps: None,
             next_attempt: BTreeMap::new(),
             bundler: tool_execution::bundle::Bundler::new(addresses_for_bundler),
+            paper_accounts: std::collections::BTreeSet::new(),
             feed: VecDeque::new(),
             launches: VecDeque::new(),
             scanner: tool_scanner::Scanner::new(150),
@@ -995,12 +997,16 @@ impl<S: Syncer> Engine<S> {
             return self.abandon(work, "journal");
         }
         let fee = self.format.fee_of(&built.draft).map_or(0, |f| f.get());
-        let rent: u64 = built
+        // Rent is charged once per token account: accounts that exist on
+        // chain or that an earlier paper fill created are not paid for again.
+        let new_accounts: Vec<Pubkey> = built
             .creates
             .iter()
-            .filter(|a| self.state.account(a).is_none())
-            .count() as u64
-            * SPL_TOKEN_ACCOUNT_RENT;
+            .filter(|a| self.state.account(a).is_none() && !self.paper_accounts.contains(*a))
+            .copied()
+            .collect();
+        let rent = new_accounts.len() as u64 * SPL_TOKEN_ACCOUNT_RENT;
+        self.paper_accounts.extend(new_accounts);
         self.paper.paper_costs(fee, 0, rent);
         let mut realized = 0i128;
         let mut delta = 0i8;
@@ -1061,7 +1067,7 @@ impl<S: Syncer> Engine<S> {
             },
         );
         self.metrics.incr(Counter::PaperFills);
-        self.push_attempt(work, "paper", "paper_complete", fee, 0, slot, None);
+        self.push_attempt(work, "paper", "none", "paper_complete", fee, 0, slot, None);
     }
 
     fn simulate(&mut self, wallet: WalletId, work: &Work, slot: Slot, cluster: &dyn Cluster) {
@@ -1140,6 +1146,7 @@ impl<S: Syncer> Engine<S> {
         self.push_attempt(
             work,
             "simulate",
+            "none",
             if ok {
                 "simulated_ok"
             } else {
@@ -1762,6 +1769,11 @@ impl<S: Syncer> Engine<S> {
         self.push_attempt(
             &t.work,
             "live",
+            if t.attempt.route == RouteId::JitoBundle {
+                "jito-bundle"
+            } else {
+                "rpc"
+            },
             label,
             spend.saturating_sub(tip_paid),
             tip_paid,
@@ -1935,6 +1947,7 @@ impl<S: Syncer> Engine<S> {
         &mut self,
         work: &Work,
         mode: &str,
+        route: &str,
         outcome: &str,
         fee: u64,
         tip: u64,
@@ -1951,6 +1964,7 @@ impl<S: Syncer> Engine<S> {
             wallet: work.legs[0].intent.wallet.0,
             legs: work.legs.len(),
             mode: mode.to_owned(),
+            route: route.to_owned(),
             outcome: outcome.to_owned(),
             fee,
             tip,
@@ -2285,7 +2299,59 @@ impl<S: Syncer> Engine<S> {
                 .collect(),
             live_pnl: pnl_view(&self.live.report(&marks)),
             paper_pnl: pnl_view(&self.paper.report(&marks)),
-            limits: format!("{:?}", self.risk.limits()),
+            limits: {
+                let l = self.risk.limits();
+                vec![
+                    (
+                        "max_notional_per_tx".into(),
+                        l.max_notional_per_tx.get().to_string(),
+                    ),
+                    (
+                        "max_exposure_per_wallet".into(),
+                        l.max_exposure_per_wallet.get().to_string(),
+                    ),
+                    (
+                        "max_exposure_per_mint".into(),
+                        l.max_exposure_per_mint.get().to_string(),
+                    ),
+                    (
+                        "max_exposure_per_strategy".into(),
+                        l.max_exposure_per_strategy.get().to_string(),
+                    ),
+                    (
+                        "max_total_exposure".into(),
+                        l.max_total_exposure.get().to_string(),
+                    ),
+                    ("max_fee_per_tx".into(), l.max_fee_per_tx.get().to_string()),
+                    ("max_tip_per_tx".into(), l.max_tip_per_tx.get().to_string()),
+                    (
+                        "max_open_reservations".into(),
+                        l.max_open_reservations.to_string(),
+                    ),
+                    (
+                        "max_open_positions".into(),
+                        l.max_open_positions.to_string(),
+                    ),
+                    (
+                        "daily_loss_stop".into(),
+                        l.daily_loss_stop.get().to_string(),
+                    ),
+                    (
+                        "daily_fee_tip_cap".into(),
+                        l.daily_fee_tip_cap.get().to_string(),
+                    ),
+                    (
+                        "max_trades_per_window".into(),
+                        l.max_trades_per_window.to_string(),
+                    ),
+                    ("rate_window_slots".into(), l.rate_window_slots.to_string()),
+                    (
+                        "sol_balance_floor".into(),
+                        l.sol_balance_floor.get().to_string(),
+                    ),
+                    ("max_cost_bps".into(), l.max_cost_bps.to_string()),
+                ]
+            },
             open_reservations: self.risk.open_count(),
             total_exposure: self.risk.total_exposure().get(),
             alerts_firing: self
@@ -2314,9 +2380,30 @@ impl<S: Syncer> Engine<S> {
             audit: self.audit.iter().rev().take(100).cloned().collect(),
             analytics: self
                 .analytics
-                .land(&tool_exec_analytics::Query::default())
-                .ok()
-                .map(|l| format!("{l:?}")),
+                .routes()
+                .into_iter()
+                .filter_map(|route| {
+                    let q = tool_exec_analytics::Query {
+                        route: Some(route.clone()),
+                        ..tool_exec_analytics::Query::default()
+                    };
+                    let l = self.analytics.land(&q).ok()?;
+                    let c = self.analytics.costs(&q).ok()?;
+                    Some(tool_protocol::status::RouteAnalytics {
+                        route,
+                        attempts: l.attempts,
+                        landed: l.landed,
+                        succeeded: l.succeeded,
+                        expired: l.expired,
+                        land_rate_bps: l.land_rate_bps,
+                        slots_to_land: l.slots_to_land,
+                        sends_per_attempt_x100: l.sends_per_attempt_x100,
+                        fees_succeeded: c.fees_succeeded.to_string(),
+                        tips_succeeded: c.tips_succeeded.to_string(),
+                        wasted_on_failures: c.wasted_on_failures.to_string(),
+                    })
+                })
+                .collect(),
             metrics: self.metrics.render_prometheus(),
             feed: self.feed.iter().take(200).cloned().collect(),
             launches: self.launches.iter().take(100).cloned().collect(),

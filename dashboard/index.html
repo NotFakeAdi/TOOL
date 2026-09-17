@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Trading Console</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="dist/main.js"></script>
+  </head>
+  <body>
+    <header>
+      <h1>Trading Console</h1>
+      <label>Engine <select id="engine" aria-label="Engine"></select></label>
+      <span id="freshness" class="muted">no status</span>
+      <button id="signout" type="button">Sign out</button>
+    </header>
+    <nav id="nav" aria-label="Pages"></nav>
+    <div id="notice" class="notice" role="status" aria-live="polite"></div>
+    <main id="main"></main>
+  </body>
+</html>

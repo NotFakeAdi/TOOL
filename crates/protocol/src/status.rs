@@ -123,6 +123,8 @@ pub struct AttemptView {
     pub legs: usize,
     /// Mode.
     pub mode: String,
+    /// Route: `none` (paper/simulate), `rpc`, `jito-bundle`.
+    pub route: String,
     /// Outcome.
     pub outcome: String,
     /// Fee (paper: estimated; live: from chain).
@@ -195,8 +197,8 @@ pub struct EngineStatus {
     pub live_pnl: PnlView,
     /// Paper PnL (estimated costs).
     pub paper_pnl: PnlView,
-    /// Limits.
-    pub limits: String,
+    /// Limits, by name.
+    pub limits: Vec<(String, String)>,
     /// Open reservations.
     pub open_reservations: u32,
     /// Total reserved exposure.
@@ -209,8 +211,8 @@ pub struct EngineStatus {
     pub log: Vec<LogEntry>,
     /// Audit, newest first.
     pub audit: Vec<AuditEntry>,
-    /// Landing statistics, when any attempt is terminal.
-    pub analytics: Option<String>,
+    /// Landing statistics per route, when any live attempt is terminal.
+    pub analytics: Vec<RouteAnalytics>,
     /// Prometheus exposition.
     pub metrics: String,
     /// Recent market events, newest first.
@@ -223,6 +225,33 @@ pub struct EngineStatus {
     pub unresolved_pools: usize,
     /// Configuration summary (no secrets, no key locations).
     pub config: Vec<(String, String)>,
+}
+
+/// Execution analytics for one route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteAnalytics {
+    /// Route.
+    pub route: String,
+    /// Terminal attempts.
+    pub attempts: u64,
+    /// Landed (ok or failed).
+    pub landed: u64,
+    /// Landed and succeeded.
+    pub succeeded: u64,
+    /// Expired.
+    pub expired: u64,
+    /// Landed share, bps.
+    pub land_rate_bps: u16,
+    /// Slots to land: p50, p95, max.
+    pub slots_to_land: Option<(u64, u64, u64)>,
+    /// Sends per attempt ×100.
+    pub sends_per_attempt_x100: u64,
+    /// Fees paid by successful attempts, lamports.
+    pub fees_succeeded: String,
+    /// Tips paid by successful attempts, lamports.
+    pub tips_succeeded: String,
+    /// Fees and tips paid by landed failures, lamports.
+    pub wasted_on_failures: String,
 }
 
 /// Token intelligence for one mint. Unknown fields are `None`.

@@ -255,6 +255,10 @@ fn paper_round_trip_on_recorded_curve_state() {
     let status = e.status();
     assert_eq!(status.attempts.len(), 2, "{:?}", status.log);
     assert!(status.paper_pnl.unpriced.is_empty(), "position closed");
+    assert_eq!(
+        status.paper_pnl.rent_deposited, "2039280",
+        "one token account's rent, not one per fill"
+    );
     assert_ne!(status.paper_pnl.realized, "0");
 
     // Journal: planned then terminal for both attempts, nothing signed.

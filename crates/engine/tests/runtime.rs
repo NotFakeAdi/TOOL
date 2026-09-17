@@ -245,8 +245,10 @@ async fn a_recorded_session_replays_through_the_process_loop_with_bus_control() 
         s.log
     );
     assert!(
-        s.limits.contains("40000000"),
-        "limit lowered via the bus: {}",
+        s.limits
+            .iter()
+            .any(|(k, v)| k == "max_notional_per_tx" && v == "40000000"),
+        "limit lowered via the bus: {:?}",
         s.limits
     );
     assert!(s.audit.iter().any(|a| a.actor == "operator@test"));
@@ -262,6 +264,9 @@ async fn a_recorded_session_replays_through_the_process_loop_with_bus_control() 
     );
     assert_eq!(query.error, None);
     assert_eq!(query.data.unwrap()["pools"].as_array().unwrap().len(), 1);
+    if let Ok(out) = std::env::var("TOOL_STATUS_OUT") {
+        fs::write(out, serde_json::to_vec_pretty(&s).unwrap()).unwrap();
+    }
     let metrics = started.metrics.render_prometheus();
     assert!(metrics.contains("tool_events_total{kind=\"paper_fills\"}"));
 }
