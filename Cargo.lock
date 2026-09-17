@@ -5066,6 +5066,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
  "toml",
+ "tool-types",
 ]
 
 [[package]]
@@ -5087,8 +5088,14 @@ dependencies = [
 name = "tool-execution"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "serde_json",
  "thiserror 2.0.20",
+ "tool-chain-tx",
  "tool-errors",
+ "tool-journal",
+ "tool-rpc",
+ "tool-testkit",
  "tool-txfmt",
  "tool-types",
 ]
@@ -5173,6 +5180,19 @@ dependencies = [
  "proptest",
  "thiserror 2.0.20",
  "tool-types",
+]
+
+[[package]]
+name = "tool-rpc"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bs58",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tool-chain-tx",
+ "tool-types",
+ "ureq",
 ]
 
 [[package]]

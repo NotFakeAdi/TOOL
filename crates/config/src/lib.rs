@@ -24,8 +24,21 @@ pub enum Mode {
     Off,
     /// Runs the whole pipeline but stops before submission.
     Paper,
+    /// As paper, plus cluster simulation of every built message.
+    Simulate,
     /// Submits real transactions.
     Live,
+}
+
+impl From<Mode> for tool_types::Mode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Off => Self::Off,
+            Mode::Paper => Self::Paper,
+            Mode::Simulate => Self::Simulate,
+            Mode::Live => Self::Live,
+        }
+    }
 }
 
 /// What a wallet is allowed to be used for.

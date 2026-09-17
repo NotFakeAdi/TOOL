@@ -6,6 +6,9 @@
 //! risk cap or sign anything.
 
 pub mod invariants;
+pub mod lifecycle;
+pub mod records;
+pub mod route;
 
 use thiserror::Error;
 use tool_txfmt::MessageDraft;

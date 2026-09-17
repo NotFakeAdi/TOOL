@@ -11,6 +11,7 @@ pub mod clock;
 pub mod event;
 pub mod ids;
 pub mod intent;
+pub mod mode;
 pub mod tx;
 
 pub use amount::{Amount, AmountError, Lamports};
@@ -21,3 +22,4 @@ pub use event::{
 };
 pub use ids::{IntentId, Pubkey, Signature, Slot, StrategyId, WalletId};
 pub use intent::{Fill, Guard, Side, SwapIntent};
+pub use mode::Mode;

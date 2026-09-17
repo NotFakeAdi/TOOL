@@ -61,17 +61,7 @@ impl StrategyKind {
     }
 }
 
-/// Trading mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    /// Emits nothing.
-    #[default]
-    Off,
-    /// Emits intents that stop before submission.
-    Paper,
-    /// Emits intents that may reach the chain.
-    Live,
-}
+pub use tool_types::Mode;
 
 /// What a strategy declares about itself at startup.
 #[derive(Clone, Debug, PartialEq, Eq)]

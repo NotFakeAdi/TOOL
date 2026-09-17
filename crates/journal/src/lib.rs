@@ -1,21 +1,33 @@
-//! The write-ahead journal.
+//! The write-ahead journal of execution attempts.
 //!
 //! One rule gives this crate its reason to exist: **a record is durable before
 //! the append call returns**, so a crash can never leave a signature in the
 //! world that no record describes (ADR-007).
 //!
-//! The second rule is idempotency: an intent id may be journaled once. A
-//! trigger delivered twice therefore cannot become two trades.
+//! Each attempt of an intent moves through records in a fixed order:
+//!
+//! ```text
+//! Planned ──► Signed ──► Submitted* ──► Terminal
+//!    └──────────────────────────────────► Terminal   (rejected / never signed)
+//! ```
+//!
+//! The journal enforces that order, so the lifecycle's safety rules are held
+//! by the durable log itself:
+//! - an intent's attempt 0 may be planned once — a trigger delivered twice
+//!   cannot become two trades;
+//! - attempt *n + 1* may only be planned after attempt *n* is terminal — a
+//!   second signature cannot exist while the first may still land;
+//! - nothing is signed before it is planned, and nothing is submitted before
+//!   it is signed.
 //!
 //! # What is and is not proven here
 //!
 //! The tests prove that `sync` is called before `append` returns, that a
-//! failed sync is *not* treated as committed, and that records survive
-//! reopening. They do **not** prove power-loss durability, which needs
-//! hardware-level fault injection and is listed as unproven in the Phase 0
-//! report.
+//! failed sync is not treated as committed, that ordering rules hold across
+//! reopening, and that torn tails are discarded. They do **not** prove
+//! power-loss durability, which needs hardware-level fault injection.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,19 +35,18 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tool_types::IntentId;
 
-/// Flushes a file to durable storage.
-///
-/// Injectable so tests can observe ordering and simulate failure.
+/// Flushes a file to durable storage. Injectable so tests can observe
+/// ordering and simulate failure.
 pub trait Syncer: Send + Sync {
-    /// Force file contents to storage.
+    /// Make everything written to `file` durable.
     ///
     /// # Errors
-    /// Whatever the underlying filesystem reports.
+    /// The underlying I/O error.
     fn sync(&self, file: &File) -> io::Result<()>;
 }
 
-/// The real syncer: `fsync` on the data.
-#[derive(Clone, Copy, Debug, Default)]
+/// The production syncer: `fdatasync`/`fsync` via `File::sync_data`.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct FileSyncer;
 
 impl Syncer for FileSyncer {
@@ -44,11 +55,43 @@ impl Syncer for FileSyncer {
     }
 }
 
-/// A shared reference to a syncer is itself a syncer, so a test can hand the
-/// journal `&spy` and keep observing the original.
 impl<S: Syncer + ?Sized> Syncer for &S {
     fn sync(&self, file: &File) -> io::Result<()> {
         (**self).sync(file)
+    }
+}
+
+/// Which step of an attempt a record describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecordKind {
+    /// The attempt's plan, written before signing.
+    Planned,
+    /// The signed bytes, written before any submission.
+    Signed,
+    /// A submission receipt; may repeat (rebroadcasts, several routes).
+    Submitted,
+    /// The terminal outcome.
+    Terminal,
+}
+
+impl RecordKind {
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Planned => 1,
+            Self::Signed => 2,
+            Self::Submitted => 3,
+            Self::Terminal => 4,
+        }
+    }
+
+    const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Planned),
+            2 => Some(Self::Signed),
+            3 => Some(Self::Submitted),
+            4 => Some(Self::Terminal),
+            _ => None,
+        }
     }
 }
 
@@ -61,20 +104,29 @@ pub struct JournalRecord {
     pub intent_id: IntentId,
     /// Which attempt for that intent, starting at 0.
     pub attempt: u32,
-    /// Opaque plan bytes. The pipeline decides the encoding.
+    /// Which step.
+    pub kind: RecordKind,
+    /// Opaque bytes. The pipeline decides the encoding.
     pub payload: Vec<u8>,
 }
 
 /// Journal failures.
 #[derive(Debug, Error)]
 pub enum JournalError {
-    /// This intent has already been journaled.
-    #[error("intent {0} is already journaled; refusing to write a second record")]
-    DuplicateIntent(String),
+    /// The record would break the attempt ordering rules.
+    #[error("intent {intent} attempt {attempt}: {reason}")]
+    OutOfOrder {
+        /// The intent.
+        intent: String,
+        /// The attempt.
+        attempt: u32,
+        /// Which rule.
+        reason: &'static str,
+    },
     /// The write or the sync failed. The record is **not** committed.
     #[error("journal io failed (record not committed): {0}")]
     Io(#[from] io::Error),
-    /// A record header was unreadable.
+    /// A record could not be parsed.
     #[error("journal is corrupt at offset {offset}: {reason}")]
     Corrupt {
         /// Byte offset where parsing stopped.
@@ -89,14 +141,25 @@ pub enum JournalError {
 pub struct Recovery {
     /// Records that parsed and passed their checksum.
     pub records: Vec<JournalRecord>,
-    /// Bytes at the tail that did not form a complete, valid record.
-    ///
-    /// A non-zero value means the process died mid-write. The partial record
-    /// is discarded, never guessed at.
+    /// Bytes at the tail that did not form a complete, valid record: the
+    /// process died mid-write. The partial record is discarded, never guessed.
     pub torn_tail_bytes: u64,
 }
 
-const HEADER_LEN: usize = 8 + 32 + 4 + 4; // seq, intent, attempt, payload len
+/// What the journal knows about one attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttemptProgress {
+    /// Planned.
+    pub planned: bool,
+    /// Signed.
+    pub signed: bool,
+    /// Submission records written.
+    pub submissions: u32,
+    /// Terminal.
+    pub terminal: bool,
+}
+
+const HEADER_LEN: usize = 8 + 32 + 4 + 1 + 4; // seq, intent, attempt, kind, payload len
 const HASH_LEN: usize = 32;
 
 /// An append-only journal on a single file.
@@ -105,17 +168,17 @@ pub struct FileJournal<S: Syncer> {
     path: PathBuf,
     syncer: S,
     next_seq: u64,
-    seen: HashSet<IntentId>,
+    attempts: HashMap<(IntentId, u32), AttemptProgress>,
+    latest: HashMap<IntentId, u32>,
 }
 
 impl<S: Syncer> FileJournal<S> {
-    /// Open (creating if needed) and replay the existing records.
-    ///
-    /// Replaying on open is what makes restart safe: the set of already
-    /// journaled intents is rebuilt before anything new can be written.
+    /// Open (creating if needed) and replay the existing records, so ordering
+    /// is enforced against everything written before a restart.
     ///
     /// # Errors
-    /// [`JournalError`] if the file cannot be opened or read.
+    /// [`JournalError`] if the file cannot be read or holds records that
+    /// break the ordering rules (which would mean corruption or tampering).
     pub fn open(path: impl AsRef<Path>, syncer: S) -> Result<Self, JournalError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
@@ -129,75 +192,198 @@ impl<S: Syncer> FileJournal<S> {
             .append(true)
             .read(true)
             .open(&path)?;
-        let next_seq = recovery.records.last().map_or(1, |r| r.seq + 1);
-        let seen = recovery.records.iter().map(|r| r.intent_id).collect();
-        Ok(Self {
+        let mut journal = Self {
             file,
             path,
             syncer,
-            next_seq,
-            seen,
-        })
+            next_seq: 1,
+            attempts: HashMap::new(),
+            latest: HashMap::new(),
+        };
+        for record in &recovery.records {
+            journal.admit(&record.intent_id, record.attempt, record.kind)?;
+            journal.next_seq = record.seq + 1;
+        }
+        Ok(journal)
+    }
+
+    fn out_of_order(intent: &IntentId, attempt: u32, reason: &'static str) -> JournalError {
+        JournalError::OutOfOrder {
+            intent: intent.to_hex(),
+            attempt,
+            reason,
+        }
+    }
+
+    /// Check the ordering rules and update the in-memory view.
+    fn admit(
+        &mut self,
+        intent: &IntentId,
+        attempt: u32,
+        kind: RecordKind,
+    ) -> Result<(), JournalError> {
+        let progress = self
+            .attempts
+            .get(&(*intent, attempt))
+            .copied()
+            .unwrap_or_default();
+        let mut next = progress;
+        match kind {
+            RecordKind::Planned => {
+                if progress.planned {
+                    return Err(Self::out_of_order(intent, attempt, "already planned"));
+                }
+                match (attempt, self.latest.get(intent)) {
+                    (0, None) => {}
+                    (0, Some(_)) => {
+                        return Err(Self::out_of_order(
+                            intent,
+                            attempt,
+                            "intent already journaled",
+                        ));
+                    }
+                    (n, Some(&latest)) if latest + 1 == n => {
+                        let previous = self
+                            .attempts
+                            .get(&(*intent, latest))
+                            .copied()
+                            .unwrap_or_default();
+                        if !previous.terminal {
+                            return Err(Self::out_of_order(
+                                intent,
+                                attempt,
+                                "previous attempt is not terminal",
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(Self::out_of_order(
+                            intent,
+                            attempt,
+                            "attempts must be consecutive",
+                        ));
+                    }
+                }
+                next.planned = true;
+                self.latest.insert(*intent, attempt);
+            }
+            RecordKind::Signed => {
+                if !progress.planned || progress.signed || progress.terminal {
+                    return Err(Self::out_of_order(
+                        intent,
+                        attempt,
+                        "signing requires a live plan, once",
+                    ));
+                }
+                next.signed = true;
+            }
+            RecordKind::Submitted => {
+                if !progress.signed || progress.terminal {
+                    return Err(Self::out_of_order(
+                        intent,
+                        attempt,
+                        "submission requires signed, non-terminal",
+                    ));
+                }
+                next.submissions = next.submissions.saturating_add(1);
+            }
+            RecordKind::Terminal => {
+                if !progress.planned || progress.terminal {
+                    return Err(Self::out_of_order(
+                        intent,
+                        attempt,
+                        "terminal requires a plan, once",
+                    ));
+                }
+                next.terminal = true;
+            }
+        }
+        self.attempts.insert((*intent, attempt), next);
+        Ok(())
     }
 
     /// Append a record, returning its sequence number once it is durable.
     ///
     /// # Errors
-    /// [`JournalError::DuplicateIntent`] if this intent was already journaled,
-    /// or [`JournalError::Io`] if the write or sync failed. In the failure case
-    /// the intent is **not** recorded as seen, so the caller may retry without
-    /// having consumed the id.
+    /// [`JournalError::OutOfOrder`] if the record breaks the ordering rules,
+    /// or [`JournalError::Io`] if the write or sync failed; in either case
+    /// nothing is committed.
     pub fn append(
         &mut self,
         intent_id: IntentId,
         attempt: u32,
+        kind: RecordKind,
         payload: &[u8],
     ) -> Result<u64, JournalError> {
-        if self.seen.contains(&intent_id) {
-            return Err(JournalError::DuplicateIntent(intent_id.to_hex()));
-        }
+        // Check against a copy first: the view only changes once durable.
+        let saved = (self.attempts.clone(), self.latest.clone());
+        self.admit(&intent_id, attempt, kind)?;
+        let (attempts_after, latest_after) = (self.attempts.clone(), self.latest.clone());
+        (self.attempts, self.latest) = saved;
 
         let seq = self.next_seq;
         let payload_len = u32::try_from(payload.len()).map_err(|_| JournalError::Corrupt {
             offset: 0,
             reason: "payload too large",
         })?;
-
         let mut bytes = Vec::with_capacity(HEADER_LEN + payload.len() + HASH_LEN);
         bytes.extend_from_slice(&seq.to_le_bytes());
         bytes.extend_from_slice(intent_id.as_bytes());
         bytes.extend_from_slice(&attempt.to_le_bytes());
+        bytes.push(kind.byte());
         bytes.extend_from_slice(&payload_len.to_le_bytes());
         bytes.extend_from_slice(payload);
         let hash = blake3::hash(&bytes);
         bytes.extend_from_slice(hash.as_bytes());
 
         self.file.write_all(&bytes)?;
-        // Durability before return. This ordering is the entire point of the
-        // crate, and `append_syncs_before_returning` is the test that holds it.
+        // Durability before return: the entire point of the crate.
         self.syncer.sync(&self.file)?;
 
         self.next_seq += 1;
-        self.seen.insert(intent_id);
+        self.attempts = attempts_after;
+        self.latest = latest_after;
         Ok(seq)
     }
 
-    /// Whether an intent has a journal record.
+    /// Whether an intent has any journaled attempt.
     #[must_use]
     pub fn contains(&self, intent_id: &IntentId) -> bool {
-        self.seen.contains(intent_id)
+        self.latest.contains_key(intent_id)
+    }
+
+    /// Progress of one attempt.
+    #[must_use]
+    pub fn progress(&self, intent_id: &IntentId, attempt: u32) -> AttemptProgress {
+        self.attempts
+            .get(&(*intent_id, attempt))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Attempts that are planned but not terminal, for restart recovery.
+    #[must_use]
+    pub fn open_attempts(&self) -> Vec<(IntentId, u32, AttemptProgress)> {
+        let mut out: Vec<_> = self
+            .attempts
+            .iter()
+            .filter(|(_, p)| p.planned && !p.terminal)
+            .map(|((i, a), p)| (*i, *a, *p))
+            .collect();
+        out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(a.1.cmp(&b.1)));
+        out
     }
 
     /// How many intents are journaled.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.seen.len()
+        self.latest.len()
     }
 
     /// Whether the journal is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.seen.is_empty()
+        self.latest.is_empty()
     }
 
     /// The file backing this journal.
@@ -209,7 +395,8 @@ impl<S: Syncer> FileJournal<S> {
     /// Read every valid record from a journal file.
     ///
     /// # Errors
-    /// [`JournalError::Io`] if the file cannot be read.
+    /// [`JournalError::Io`] if the file cannot be read, or
+    /// [`JournalError::Corrupt`] for a checksummed record with an unknown kind.
     pub fn scan(path: impl AsRef<Path>) -> Result<Recovery, JournalError> {
         let path = path.as_ref();
         if !path.exists() {
@@ -227,29 +414,31 @@ impl<S: Syncer> FileJournal<S> {
             }
             let header = &bytes[offset..offset + HEADER_LEN];
             let payload_len =
-                u32::from_le_bytes([header[44], header[45], header[46], header[47]]) as usize;
+                u32::from_le_bytes([header[45], header[46], header[47], header[48]]) as usize;
             let total = HEADER_LEN + payload_len + HASH_LEN;
             if remaining < total {
                 break;
             }
-
             let record_bytes = &bytes[offset..offset + HEADER_LEN + payload_len];
             let stored_hash = &bytes[offset + HEADER_LEN + payload_len..offset + total];
             if blake3::hash(record_bytes).as_bytes() != stored_hash {
                 break; // torn or corrupt: stop, do not guess
             }
-
-            let mut seq_bytes = [0u8; 8];
-            seq_bytes.copy_from_slice(&header[0..8]);
-            let mut intent_bytes = [0u8; 32];
-            intent_bytes.copy_from_slice(&header[8..40]);
-            let mut attempt_bytes = [0u8; 4];
-            attempt_bytes.copy_from_slice(&header[40..44]);
-
+            let kind = RecordKind::from_byte(header[44]).ok_or(JournalError::Corrupt {
+                offset: offset as u64,
+                reason: "unknown record kind",
+            })?;
+            let mut seq = [0u8; 8];
+            seq.copy_from_slice(&header[0..8]);
+            let mut intent = [0u8; 32];
+            intent.copy_from_slice(&header[8..40]);
+            let mut attempt = [0u8; 4];
+            attempt.copy_from_slice(&header[40..44]);
             recovery.records.push(JournalRecord {
-                seq: u64::from_le_bytes(seq_bytes),
-                intent_id: IntentId::from_bytes(intent_bytes),
-                attempt: u32::from_le_bytes(attempt_bytes),
+                seq: u64::from_le_bytes(seq),
+                intent_id: IntentId::from_bytes(intent),
+                attempt: u32::from_le_bytes(attempt),
+                kind,
                 payload: bytes[offset + HEADER_LEN..offset + HEADER_LEN + payload_len].to_vec(),
             });
             offset += total;

@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use tool_journal::{FileJournal, FileSyncer, JournalError, Syncer};
+use tool_journal::{FileJournal, FileSyncer, JournalError, RecordKind, Syncer};
 use tool_testkit::{SpySyncer, TempDir};
 use tool_types::{IntentId, StrategyId};
 
@@ -19,13 +19,17 @@ fn append_syncs_before_returning() {
     {
         let mut journal = FileJournal::open(dir.join("wal"), &spy).unwrap();
         assert_eq!(spy.calls(), 0, "opening must not sync");
-        journal.append(intent(b"a"), 0, b"plan-a").unwrap();
+        journal
+            .append(intent(b"a"), 0, RecordKind::Planned, b"plan-a")
+            .unwrap();
         assert_eq!(
             spy.calls(),
             1,
             "append must sync exactly once before returning"
         );
-        journal.append(intent(b"b"), 0, b"plan-b").unwrap();
+        journal
+            .append(intent(b"b"), 0, RecordKind::Planned, b"plan-b")
+            .unwrap();
         assert_eq!(spy.calls(), 2);
     }
 }
@@ -38,7 +42,7 @@ fn a_failed_sync_is_not_a_commit() {
     let id = intent(b"a");
 
     let err = journal
-        .append(id, 0, b"plan")
+        .append(id, 0, RecordKind::Planned, b"plan")
         .expect_err("a failed sync must fail the append");
     assert!(matches!(err, JournalError::Io(_)), "got {err:?}");
     assert!(
@@ -53,12 +57,17 @@ fn a_duplicate_intent_is_refused() {
     let mut journal = FileJournal::open(dir.join("wal"), FileSyncer).unwrap();
     let id = intent(b"same-trigger");
 
-    assert_eq!(journal.append(id, 0, b"first").unwrap(), 1);
+    assert_eq!(
+        journal
+            .append(id, 0, RecordKind::Planned, b"first")
+            .unwrap(),
+        1
+    );
     let err = journal
-        .append(id, 0, b"second")
+        .append(id, 0, RecordKind::Planned, b"second")
         .expect_err("the same intent must not be journaled twice");
     assert!(
-        matches!(err, JournalError::DuplicateIntent(_)),
+        matches!(err, JournalError::OutOfOrder { .. }),
         "got {err:?}"
     );
     assert_eq!(journal.len(), 1);
@@ -72,8 +81,18 @@ fn records_survive_reopening_and_rebuild_the_seen_set() {
 
     {
         let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
-        journal.append(id, 0, b"plan-a").unwrap();
-        journal.append(intent(b"b"), 1, b"plan-b").unwrap();
+        journal
+            .append(id, 0, RecordKind::Planned, b"plan-a")
+            .unwrap();
+        journal
+            .append(intent(b"b"), 0, RecordKind::Planned, b"plan-b")
+            .unwrap();
+        journal
+            .append(intent(b"b"), 0, RecordKind::Terminal, b"expired")
+            .unwrap();
+        journal
+            .append(intent(b"b"), 1, RecordKind::Planned, b"plan-b2")
+            .unwrap();
     }
 
     let reopened = FileJournal::open(&path, FileSyncer).unwrap();
@@ -88,11 +107,12 @@ fn records_survive_reopening_and_rebuild_the_seen_set() {
     );
 
     let recovery = FileJournal::<FileSyncer>::scan(&path).unwrap();
-    assert_eq!(recovery.records.len(), 2);
+    assert_eq!(recovery.records.len(), 4);
     assert_eq!(recovery.torn_tail_bytes, 0);
     assert_eq!(recovery.records[0].seq, 1);
-    assert_eq!(recovery.records[1].seq, 2);
-    assert_eq!(recovery.records[1].attempt, 1);
+    assert_eq!(recovery.records[3].seq, 4);
+    assert_eq!(recovery.records[3].attempt, 1);
+    assert_eq!(recovery.records[2].kind, RecordKind::Terminal);
     assert_eq!(recovery.records[0].payload, b"plan-a");
 }
 
@@ -102,11 +122,15 @@ fn sequence_numbers_continue_after_a_restart() {
     let path = dir.join("wal");
     {
         let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
-        journal.append(intent(b"a"), 0, b"x").unwrap();
+        journal
+            .append(intent(b"a"), 0, RecordKind::Planned, b"x")
+            .unwrap();
     }
     let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
     assert_eq!(
-        journal.append(intent(b"b"), 0, b"y").unwrap(),
+        journal
+            .append(intent(b"b"), 0, RecordKind::Planned, b"y")
+            .unwrap(),
         2,
         "sequence must not restart at 1"
     );
@@ -118,7 +142,9 @@ fn a_torn_tail_is_discarded_not_guessed() {
     let path = dir.join("wal");
     {
         let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
-        journal.append(intent(b"a"), 0, b"complete").unwrap();
+        journal
+            .append(intent(b"a"), 0, RecordKind::Planned, b"complete")
+            .unwrap();
     }
     // Simulate a crash mid-write: a partial record appended after a good one.
     {
@@ -151,7 +177,9 @@ fn a_corrupted_payload_fails_its_checksum_and_is_not_returned() {
     let path = dir.join("wal");
     {
         let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
-        journal.append(intent(b"a"), 0, b"payload").unwrap();
+        journal
+            .append(intent(b"a"), 0, RecordKind::Planned, b"payload")
+            .unwrap();
     }
 
     let mut bytes = std::fs::read(&path).unwrap();
@@ -176,7 +204,9 @@ fn the_real_syncer_works_on_this_filesystem() {
     let dir = TempDir::new("wal-real");
     let path = dir.join("wal");
     let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
-    journal.append(intent(b"real"), 0, b"payload").unwrap();
+    journal
+        .append(intent(b"real"), 0, RecordKind::Planned, b"payload")
+        .unwrap();
     assert_eq!(
         FileJournal::<FileSyncer>::scan(&path)
             .unwrap()
@@ -194,4 +224,89 @@ fn a_borrowed_syncer_satisfies_the_trait() {
     fn assert_syncer<S: Syncer>(_: &S) {}
     let spy = SpySyncer::new();
     assert_syncer(&&spy);
+}
+
+#[test]
+fn attempt_ordering_is_enforced_and_survives_a_restart() {
+    let dir = TempDir::new("wal-order");
+    let path = dir.join("wal");
+    let id = intent(b"ordered");
+    {
+        let mut j = FileJournal::open(&path, FileSyncer).unwrap();
+        // Nothing before a plan.
+        for kind in [
+            RecordKind::Signed,
+            RecordKind::Submitted,
+            RecordKind::Terminal,
+        ] {
+            assert!(
+                matches!(
+                    j.append(id, 0, kind, b""),
+                    Err(JournalError::OutOfOrder { .. })
+                ),
+                "{kind:?}"
+            );
+        }
+        j.append(id, 0, RecordKind::Planned, b"plan").unwrap();
+        assert!(
+            matches!(
+                j.append(id, 0, RecordKind::Submitted, b""),
+                Err(JournalError::OutOfOrder { .. })
+            ),
+            "submit before sign"
+        );
+        j.append(id, 0, RecordKind::Signed, b"bytes").unwrap();
+        assert!(
+            matches!(
+                j.append(id, 0, RecordKind::Signed, b""),
+                Err(JournalError::OutOfOrder { .. })
+            ),
+            "sign twice"
+        );
+        j.append(id, 0, RecordKind::Submitted, b"rpc").unwrap();
+        j.append(id, 0, RecordKind::Submitted, b"rebroadcast")
+            .unwrap();
+        // A second attempt while the first may still land: refused.
+        assert!(matches!(
+            j.append(id, 1, RecordKind::Planned, b""),
+            Err(JournalError::OutOfOrder { .. })
+        ));
+        assert!(matches!(
+            j.append(id, 2, RecordKind::Planned, b""),
+            Err(JournalError::OutOfOrder { .. })
+        ));
+    }
+    let mut j = FileJournal::open(&path, FileSyncer).unwrap();
+    let open = j.open_attempts();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].2.signed && open[0].2.submissions == 2 && !open[0].2.terminal);
+    assert!(
+        matches!(
+            j.append(id, 1, RecordKind::Planned, b""),
+            Err(JournalError::OutOfOrder { .. })
+        ),
+        "still refused after restart"
+    );
+    j.append(id, 0, RecordKind::Terminal, b"expired").unwrap();
+    assert!(
+        matches!(
+            j.append(id, 0, RecordKind::Submitted, b""),
+            Err(JournalError::OutOfOrder { .. })
+        ),
+        "no submission after terminal"
+    );
+    j.append(id, 1, RecordKind::Planned, b"retry").unwrap();
+    assert_eq!(j.open_attempts().len(), 1);
+}
+
+#[test]
+fn a_rejected_attempt_goes_straight_to_terminal() {
+    let dir = TempDir::new("wal-reject");
+    let mut j = FileJournal::open(dir.join("wal"), FileSyncer).unwrap();
+    let id = intent(b"rejected");
+    j.append(id, 0, RecordKind::Planned, b"plan").unwrap();
+    j.append(id, 0, RecordKind::Terminal, b"signer refused")
+        .unwrap();
+    assert!(j.open_attempts().is_empty());
+    assert!(!j.progress(&id, 0).signed);
 }
