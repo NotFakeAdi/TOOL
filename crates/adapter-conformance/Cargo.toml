@@ -15,6 +15,12 @@ path = "src/lib.rs"
 [dev-dependencies]
 tool-adapters.workspace = true
 tool-market.workspace = true
+tool-engine.workspace = true
+tool-signer.workspace = true
+tool-txfmt.workspace = true
+tool-fees.workspace = true
+tool-wallet-graph.workspace = true
+tool-chain-state.workspace = true
 tool-chain-tx.workspace = true
 tool-types.workspace = true
 tool-token-safety.workspace = true
