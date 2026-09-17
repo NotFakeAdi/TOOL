@@ -265,9 +265,10 @@ fn a_failed_transaction_costs_exactly_its_fee() {
 #[test]
 fn drift_is_reported_per_asset() {
     let mint = Pubkey::new([3; 32]);
-    let mut ledger = Holdings::default();
-    ledger.sol = 1_000;
-    ledger.tokens.insert(mint, 50);
+    let ledger = Holdings {
+        sol: 1_000,
+        tokens: [(mint, 50)].into(),
+    };
     let mut chain = ledger.clone();
     assert!(reconcile(&ledger, &chain).is_empty());
     chain.tokens.insert(mint, 49);

@@ -148,6 +148,18 @@ impl BundleTipPolicy for TipInLastLeg {
     }
 }
 
+/// Everything tipping needs for one assembly.
+pub struct TipInputs<'a> {
+    /// The tip policy.
+    pub policy: &'a dyn BundleTipPolicy,
+    /// Observed conditions.
+    pub conditions: TipConditions,
+    /// Caps.
+    pub limits: TipLimits,
+    /// Published tip accounts.
+    pub accounts: &'a [Pubkey],
+}
+
 /// An assembled bundle, ready for signing leg by leg.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssembledBundle {
@@ -211,10 +223,7 @@ impl Bundler {
         &mut self,
         request: BundleRequest,
         format: &dyn TransactionFormat,
-        tips: &dyn BundleTipPolicy,
-        conditions: &TipConditions,
-        limits: &TipLimits,
-        tip_accounts: &[Pubkey],
+        tip: &TipInputs<'_>,
         rng: &mut dyn Rng,
     ) -> Result<AssembledBundle, BundleError> {
         let count = request.legs.len();
@@ -256,9 +265,9 @@ impl Bundler {
         }
 
         // Tip.
-        let (amount, placement) = tips.decide(&request, conditions);
+        let (amount, placement) = tip.policy.decide(&request, &tip.conditions);
         let mut legs = request.legs;
-        let tip = match placement {
+        let tipped = match placement {
             TipPlacement::None => None,
             TipPlacement::InTradeTx { tx_index } => {
                 if amount.get() < MIN_TIP_LAMPORTS {
@@ -267,18 +276,18 @@ impl Bundler {
                         reason: "below the 1 000 lamport minimum",
                     });
                 }
-                if amount > limits.max_tip {
+                if amount > tip.limits.max_tip {
                     return Err(BundleError::Tip {
                         amount: amount.get(),
                         reason: "above the configured cap",
                     });
                 }
-                if tip_accounts.is_empty() {
+                if tip.accounts.is_empty() {
                     return Err(BundleError::NoTipAccounts);
                 }
                 let index =
-                    usize::try_from(rng.next_u64() % tip_accounts.len() as u64).unwrap_or(0);
-                let account = tip_accounts[index];
+                    usize::try_from(rng.next_u64() % tip.accounts.len() as u64).unwrap_or(0);
+                let account = tip.accounts[index];
                 let leg = legs.get_mut(tx_index).ok_or(BundleError::Tip {
                     amount: amount.get(),
                     reason: "placement references no leg",
@@ -322,9 +331,9 @@ impl Bundler {
         Ok(AssembledBundle {
             bundle_id: id,
             legs,
-            tip,
+            tip: tipped,
             route,
-            policy_ids: vec![tips.id(), "bundler-v1"],
+            policy_ids: vec![tip.policy.id(), "bundler-v1"],
         })
     }
 }

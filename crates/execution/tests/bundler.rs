@@ -2,7 +2,7 @@
 
 use tool_execution::bundle::{
     AssembledBundle, BundleClassification, BundleError, BundleLeg, BundleRequest, Bundler,
-    TipInLastLeg, bundle_id, classify_bundle,
+    TipInLastLeg, TipInputs, bundle_id, classify_bundle,
 };
 use tool_execution::{RouteId, TipConditions, TipLimits, TipSource};
 use tool_signer::{
@@ -78,17 +78,19 @@ fn assemble(
     bundler.assemble(
         request,
         &V0Format,
-        &TipInLastLeg {
-            source: TipSource::FloorPercentile { percentile: 50 },
+        &TipInputs {
+            policy: &TipInLastLeg {
+                source: TipSource::FloorPercentile { percentile: 50 },
+            },
+            conditions: TipConditions {
+                floor: Lamports::new(5_000),
+                expected_profit: None,
+            },
+            limits: TipLimits {
+                max_tip: Lamports::new(cap),
+            },
+            accounts: &tip_accounts(),
         },
-        &TipConditions {
-            floor: Lamports::new(5_000),
-            expected_profit: None,
-        },
-        &TipLimits {
-            max_tip: Lamports::new(cap),
-        },
-        &tip_accounts(),
         &mut SeqRng(0),
     )
 }
@@ -181,14 +183,16 @@ fn every_hard_rule_fails_closed() {
         bundler.assemble(
             request(vec![leg(1, pool)]),
             &V0Format,
-            &TipInLastLeg {
-                source: TipSource::Fixed(Lamports::new(5_000))
+            &TipInputs {
+                policy: &TipInLastLeg {
+                    source: TipSource::Fixed(Lamports::new(5_000))
+                },
+                conditions: TipConditions::default(),
+                limits: TipLimits {
+                    max_tip: Lamports::new(9_000)
+                },
+                accounts: &[]
             },
-            &TipConditions::default(),
-            &TipLimits {
-                max_tip: Lamports::new(9_000)
-            },
-            &[],
             &mut SeqRng(0)
         ) == Err(BundleError::NoTipAccounts)
     );
@@ -212,14 +216,16 @@ fn tips_below_the_network_minimum_are_raised_not_sent_short() {
         .assemble(
             request(vec![leg(1, Pubkey::new([50; 32]))]),
             &V0Format,
-            &TipInLastLeg {
-                source: TipSource::Fixed(Lamports::new(10)),
+            &TipInputs {
+                policy: &TipInLastLeg {
+                    source: TipSource::Fixed(Lamports::new(10)),
+                },
+                conditions: TipConditions::default(),
+                limits: TipLimits {
+                    max_tip: Lamports::new(9_000),
+                },
+                accounts: &tip_accounts(),
             },
-            &TipConditions::default(),
-            &TipLimits {
-                max_tip: Lamports::new(9_000),
-            },
-            &tip_accounts(),
             &mut SeqRng(0),
         )
         .unwrap();
