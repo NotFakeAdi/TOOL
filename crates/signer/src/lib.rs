@@ -32,8 +32,7 @@ use tool_types::{IntentId, Lamports, Pubkey, Signature, Slot};
 pub use key::{SigningKey, verify};
 pub use keystore::{KdfParams, KeyInfo, KeyRole, Keystore, KeystoreError};
 
-/// The system program id.
-pub const SYSTEM_PROGRAM: Pubkey = Pubkey::new([0; 32]);
+pub use tool_types::programs::SYSTEM_PROGRAM;
 
 /// A fingerprint of an approved instruction: program, every account with its
 /// signer and writable flags in order, and a hash of the data. A changed

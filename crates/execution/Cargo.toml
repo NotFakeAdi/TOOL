@@ -17,7 +17,9 @@ tool-rpc.workspace = true
 tool-journal.workspace = true
 base64.workspace = true
 serde_json.workspace = true
+blake3.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 tool-testkit.workspace = true
+tool-signer.workspace = true

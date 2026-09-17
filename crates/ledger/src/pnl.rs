@@ -1,0 +1,324 @@
+//! FIFO lots and profit and loss.
+//!
+//! Cost basis is lamports of trade value only; fees, tips and transfer fees
+//! are separate lines so each cost stays visible. Realized PnL is proceeds
+//! minus the FIFO cost of the units sold. Unrealized PnL needs a mark; a
+//! position without one is reported in `unpriced`, never valued at zero.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use tool_types::{Pubkey, Slot, WalletId};
+
+/// Units bought together at one cost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lot {
+    /// Remaining base units.
+    pub units: u128,
+    /// Remaining cost basis, lamports (pro-rated as units are sold).
+    pub cost: u128,
+    /// Slot acquired.
+    pub slot: Slot,
+}
+
+/// A mark: lamports per `per_units` base units, with its provenance slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkPrice {
+    /// Lamports.
+    pub lamports: u128,
+    /// For this many base units.
+    pub per_units: u128,
+    /// Slot the price was observed.
+    pub slot: Slot,
+}
+
+/// A position that cannot be valued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unpriced {
+    /// Wallet.
+    pub wallet: WalletId,
+    /// Mint.
+    pub mint: Pubkey,
+    /// Units held.
+    pub units: u128,
+    /// Cost basis held, lamports.
+    pub cost: u128,
+}
+
+/// PnL for one position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PositionPnl {
+    /// Wallet.
+    pub wallet: WalletId,
+    /// Mint.
+    pub mint: Pubkey,
+    /// Units held.
+    pub units: u128,
+    /// Cost basis held.
+    pub cost: u128,
+    /// Market value at the mark.
+    pub value: u128,
+    /// Unrealized PnL.
+    pub unrealized: i128,
+    /// The mark used.
+    pub mark: MarkPrice,
+}
+
+/// A PnL report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PnlReport {
+    /// Realized trade PnL, lamports.
+    pub realized: i128,
+    /// Base + priority fees paid.
+    pub fees: u128,
+    /// Tips paid.
+    pub tips: u128,
+    /// Token-2022 transfer fees paid, in lamport value where known.
+    pub transfer_fees: u128,
+    /// Rent currently deposited in accounts (refundable).
+    pub rent_deposited: i128,
+    /// Priced open positions.
+    pub positions: Vec<PositionPnl>,
+    /// Positions without a price.
+    pub unpriced: Vec<Unpriced>,
+    /// Realized minus every cost line: the number that matters.
+    pub net_realized: i128,
+}
+
+/// Sale that exceeded held units.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Oversold {
+    /// Units requested.
+    pub requested: u128,
+    /// Units held.
+    pub held: u128,
+}
+
+/// FIFO lots per wallet and mint, with cost lines.
+#[derive(Clone, Debug, Default)]
+pub struct PositionBook {
+    lots: BTreeMap<(WalletId, Pubkey), VecDeque<Lot>>,
+    realized: i128,
+    fees: u128,
+    tips: u128,
+    transfer_fees: u128,
+    rent: i128,
+}
+
+impl PositionBook {
+    /// Record a buy of `units` for `cost` lamports of trade value.
+    pub fn buy(&mut self, wallet: WalletId, mint: Pubkey, units: u128, cost: u128, slot: Slot) {
+        if units == 0 {
+            return;
+        }
+        self.lots
+            .entry((wallet, mint))
+            .or_default()
+            .push_back(Lot { units, cost, slot });
+    }
+
+    /// Record a sale of `units` for `proceeds` lamports; returns realized PnL.
+    ///
+    /// # Errors
+    /// [`Oversold`] if more units are sold than held — the ledger is wrong,
+    /// which is a reconciliation failure, not something to guess past.
+    pub fn sell(
+        &mut self,
+        wallet: WalletId,
+        mint: Pubkey,
+        units: u128,
+        proceeds: u128,
+    ) -> Result<i128, Oversold> {
+        let lots = self.lots.entry((wallet, mint)).or_default();
+        let held: u128 = lots.iter().map(|l| l.units).sum();
+        if units > held {
+            return Err(Oversold {
+                requested: units,
+                held,
+            });
+        }
+        let mut remaining = units;
+        let mut cost = 0u128;
+        while remaining > 0 {
+            let Some(lot) = lots.front_mut() else { break };
+            let take = remaining.min(lot.units);
+            // Pro-rate cost, rounding the consumed cost up so no cost basis
+            // is ever silently dropped by truncation.
+            let part = if take == lot.units {
+                lot.cost
+            } else {
+                (lot.cost * take).div_ceil(lot.units)
+            };
+            cost += part;
+            lot.units -= take;
+            lot.cost -= part;
+            remaining -= take;
+            if lot.units == 0 {
+                lots.pop_front();
+            }
+        }
+        if lots.is_empty() {
+            self.lots.remove(&(wallet, mint));
+        }
+        let pnl = i128::try_from(proceeds).unwrap_or(i128::MAX)
+            - i128::try_from(cost).unwrap_or(i128::MAX);
+        self.realized += pnl;
+        Ok(pnl)
+    }
+
+    /// Record costs.
+    pub fn costs(&mut self, fee: u64, tip: u64, transfer_fee: u64, rent_net: i128) {
+        self.fees += u128::from(fee);
+        self.tips += u128::from(tip);
+        self.transfer_fees += u128::from(transfer_fee);
+        self.rent += rent_net;
+    }
+
+    /// Open positions count.
+    #[must_use]
+    pub fn open_positions(&self) -> usize {
+        self.lots.len()
+    }
+
+    /// Units held.
+    #[must_use]
+    pub fn held(&self, wallet: WalletId, mint: &Pubkey) -> u128 {
+        self.lots
+            .get(&(wallet, *mint))
+            .map_or(0, |l| l.iter().map(|x| x.units).sum())
+    }
+
+    /// A report, valuing positions at the marks supplied.
+    #[must_use]
+    pub fn report(&self, marks: &BTreeMap<Pubkey, MarkPrice>) -> PnlReport {
+        let mut report = PnlReport {
+            realized: self.realized,
+            fees: self.fees,
+            tips: self.tips,
+            transfer_fees: self.transfer_fees,
+            rent_deposited: self.rent,
+            ..PnlReport::default()
+        };
+        for ((wallet, mint), lots) in &self.lots {
+            let units: u128 = lots.iter().map(|l| l.units).sum();
+            let cost: u128 = lots.iter().map(|l| l.cost).sum();
+            match marks.get(mint) {
+                Some(mark) if mark.per_units > 0 => {
+                    let value = mark.lamports * units / mark.per_units;
+                    report.positions.push(PositionPnl {
+                        wallet: *wallet,
+                        mint: *mint,
+                        units,
+                        cost,
+                        value,
+                        unrealized: i128::try_from(value).unwrap_or(i128::MAX)
+                            - i128::try_from(cost).unwrap_or(i128::MAX),
+                        mark: *mark,
+                    });
+                }
+                _ => report.unpriced.push(Unpriced {
+                    wallet: *wallet,
+                    mint: *mint,
+                    units,
+                    cost,
+                }),
+            }
+        }
+        let costs = i128::try_from(self.fees + self.tips + self.transfer_fees).unwrap_or(i128::MAX);
+        report.net_realized = self.realized - costs;
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const W: WalletId = WalletId(1);
+    const M: Pubkey = Pubkey::new([7; 32]);
+
+    #[test]
+    fn fifo_realizes_against_the_oldest_lots() {
+        let mut book = PositionBook::default();
+        book.buy(W, M, 100, 1_000, Slot(1));
+        book.buy(W, M, 100, 3_000, Slot(2));
+        assert_eq!(
+            book.sell(W, M, 150, 3_000).unwrap(),
+            3_000 - (1_000 + 1_500)
+        );
+        assert_eq!(book.held(W, &M), 50);
+        assert_eq!(book.sell(W, M, 50, 2_000).unwrap(), 500);
+        assert_eq!(book.open_positions(), 0);
+        assert_eq!(
+            book.sell(W, M, 1, 1),
+            Err(Oversold {
+                requested: 1,
+                held: 0
+            })
+        );
+    }
+
+    #[test]
+    fn unpriced_positions_are_reported_not_zeroed_and_costs_reduce_net() {
+        let mut book = PositionBook::default();
+        book.buy(W, M, 10, 500, Slot(1));
+        book.buy(W, Pubkey::new([8; 32]), 5, 100, Slot(1));
+        book.costs(5_000, 1_000, 0, 2_039_280);
+        let marks = BTreeMap::from([(
+            M,
+            MarkPrice {
+                lamports: 60,
+                per_units: 1,
+                slot: Slot(2),
+            },
+        )]);
+        let r = book.report(&marks);
+        assert_eq!(r.positions.len(), 1);
+        assert_eq!(
+            (r.positions[0].value, r.positions[0].unrealized),
+            (600, 100)
+        );
+        assert_eq!(
+            r.unpriced,
+            vec![Unpriced {
+                wallet: W,
+                mint: Pubkey::new([8; 32]),
+                units: 5,
+                cost: 100
+            }]
+        );
+        assert_eq!(r.net_realized, -6_000);
+    }
+
+    proptest! {
+        /// Buying then selling everything realizes exactly proceeds − cost,
+        /// whatever the split into lots and sales.
+        #[test]
+        fn total_realized_equals_total_proceeds_minus_total_cost(
+            buys in proptest::collection::vec((1u64..1_000_000, 1u64..1_000_000_000), 1..10),
+            cuts in proptest::collection::vec(1u64..1_000_000, 0..10),
+        ) {
+            let mut book = PositionBook::default();
+            let mut units = 0u128;
+            let mut cost = 0u128;
+            for (u, c) in &buys {
+                book.buy(W, M, u128::from(*u), u128::from(*c), Slot(1));
+                units += u128::from(*u);
+                cost += u128::from(*c);
+            }
+            let mut sold = 0u128;
+            let mut proceeds = 0u128;
+            let mut realized = 0i128;
+            for cut in cuts {
+                let take = u128::from(cut).min(units - sold);
+                if take == 0 { break; }
+                realized += book.sell(W, M, take, take * 3).unwrap();
+                sold += take;
+                proceeds += take * 3;
+            }
+            realized += book.sell(W, M, units - sold, 0).unwrap();
+            prop_assert_eq!(realized, i128::try_from(proceeds).unwrap() - i128::try_from(cost).unwrap());
+            prop_assert_eq!(book.open_positions(), 0);
+        }
+    }
+}

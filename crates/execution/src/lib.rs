@@ -5,6 +5,7 @@
 //! they cannot break the invariants in [`invariants`], and they cannot raise a
 //! risk cap or sign anything.
 
+pub mod bundle;
 pub mod invariants;
 pub mod lifecycle;
 pub mod records;

@@ -7,9 +7,7 @@
 use tool_types::Pubkey;
 
 /// System program. `11111111111111111111111111111111`
-pub const SYSTEM_PROGRAM: Pubkey = Pubkey::new([
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-]);
+pub use tool_types::programs::SYSTEM_PROGRAM;
 
 /// SPL Token program. `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`
 pub const TOKEN_PROGRAM: Pubkey = Pubkey::new([

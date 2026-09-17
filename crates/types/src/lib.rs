@@ -12,6 +12,7 @@ pub mod event;
 pub mod ids;
 pub mod intent;
 pub mod mode;
+pub mod programs;
 pub mod tx;
 
 pub use amount::{Amount, AmountError, Lamports};

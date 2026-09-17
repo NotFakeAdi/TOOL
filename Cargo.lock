@@ -5089,12 +5089,14 @@ name = "tool-execution"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "serde_json",
  "thiserror 2.0.20",
  "tool-chain-tx",
  "tool-errors",
  "tool-journal",
  "tool-rpc",
+ "tool-signer",
  "tool-testkit",
  "tool-txfmt",
  "tool-types",
@@ -5155,6 +5157,18 @@ dependencies = [
  "blake3",
  "thiserror 2.0.20",
  "tool-testkit",
+ "tool-types",
+]
+
+[[package]]
+name = "tool-ledger"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tool-adapters",
+ "tool-chain-tx",
  "tool-types",
 ]
 

@@ -32,6 +32,7 @@ tool-adapters = { path = "crates/adapters" }
 tool-token-safety = { path = "crates/token-safety" }
 tool-adapter-conformance = { path = "crates/adapter-conformance" }
 tool-rpc = { path = "crates/rpc" }
+tool-ledger = { path = "crates/ledger" }
 
 # external
 arc-swap = "1"
