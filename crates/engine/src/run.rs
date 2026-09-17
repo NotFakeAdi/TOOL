@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use tool_bus::Bus;
 use tool_chain_state::AccountRecord;
 use tool_config::Config;
@@ -24,7 +23,6 @@ use tool_types::{Lamports, Mode, Pubkey, Slot};
 use tool_wallet_graph::GraphConfig;
 
 use crate::assemble::{self, AssembleError};
-use crate::control::Command;
 use crate::engine::{Cluster, Engine, EngineConfig, EngineParts};
 use crate::gate::{Cluster as ClusterId, LiveGate};
 use crate::rpc_cluster::RpcCluster;
@@ -64,38 +62,7 @@ pub enum RunError {
     Source(String),
 }
 
-/// A command as it travels on the bus.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandEnvelope {
-    /// Correlation id.
-    pub id: String,
-    /// Authenticated actor (set by the API, never by the operator).
-    pub actor: String,
-    /// The command.
-    pub command: Command,
-}
-
-/// A command's result.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CommandResult {
-    /// Correlation id.
-    pub id: String,
-    /// Accepted.
-    pub ok: bool,
-    /// Outcome message.
-    pub message: String,
-}
-
-/// Bus subjects for an engine.
-#[must_use]
-pub fn subjects(engine_id: &str) -> (String, String, String) {
-    (
-        format!("tool.engine.{engine_id}.status"),
-        format!("tool.engine.{engine_id}.command"),
-        format!("tool.engine.{engine_id}.result"),
-    )
-}
+pub use tool_protocol::bus::{CommandEnvelope, CommandResult, subjects};
 
 /// A started engine and what it holds.
 pub struct Started {

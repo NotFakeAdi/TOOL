@@ -12,12 +12,12 @@
 pub mod assemble;
 pub mod book;
 pub mod builder;
-pub mod control;
 pub mod engine;
 pub mod gate;
 pub mod rpc_cluster;
 pub mod run;
-pub mod status;
 pub mod wallets;
+
+pub use tool_protocol::{bus, control, status};
 
 pub use engine::{Cluster, Engine, EngineConfig, EngineParts, StrategySlot, Work};

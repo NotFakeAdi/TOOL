@@ -1,23 +1,23 @@
 //! What the engine reports: serializable, and free of key material by
 //! construction (nothing here can hold a signer, key or secret).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::control::AuditEntry;
 
 /// A log line.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     /// Slot.
     pub slot: u64,
     /// Level.
-    pub level: &'static str,
+    pub level: String,
     /// Message.
     pub message: String,
 }
 
 /// A strategy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyView {
     /// Id.
     pub id: String,
@@ -32,7 +32,7 @@ pub struct StrategyView {
 }
 
 /// A wallet.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalletView {
     /// Id.
     pub id: u32,
@@ -55,7 +55,7 @@ pub struct WalletView {
 }
 
 /// An attempt.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptView {
     /// Intent id.
     pub intent: String,
@@ -82,7 +82,7 @@ pub struct AttemptView {
 }
 
 /// Decode counters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodeView {
     /// Transactions offered.
     pub transactions: u64,
@@ -92,19 +92,9 @@ pub struct DecodeView {
     pub events: u64,
 }
 
-impl From<tool_market::state::DecodeStats> for DecodeView {
-    fn from(s: tool_market::state::DecodeStats) -> Self {
-        Self {
-            transactions: s.transactions,
-            failures: s.failures,
-            events: s.events,
-        }
-    }
-}
-
 /// A PnL report. Lamports as strings (i128); unpriced positions are listed,
 /// never valued.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PnlView {
     /// Realized trade PnL.
     pub realized: String,
@@ -122,32 +112,8 @@ pub struct PnlView {
     pub unpriced: Vec<(String, String, String)>,
 }
 
-impl From<&tool_ledger::PnlReport> for PnlView {
-    fn from(r: &tool_ledger::PnlReport) -> Self {
-        Self {
-            realized: r.realized.to_string(),
-            fees: r.fees.to_string(),
-            tips: r.tips.to_string(),
-            transfer_fees: r.transfer_fees.to_string(),
-            rent_deposited: r.rent_deposited.to_string(),
-            net_realized: r.net_realized.to_string(),
-            unpriced: r
-                .unpriced
-                .iter()
-                .map(|u| {
-                    (
-                        tool_chain_tx::pubkey_to_base58(&u.mint),
-                        u.units.to_string(),
-                        u.cost.to_string(),
-                    )
-                })
-                .collect(),
-        }
-    }
-}
-
 /// Everything the API serves.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineStatus {
     /// Engine id.
     pub engine_id: String,

@@ -138,6 +138,26 @@ pub const RULES: &[Rule] = &[
         because: "reserved modules share the strategy boundary: no keys, no submission, no fee formats",
     },
     Rule {
+        from: &["tool-api", "tool-protocol"],
+        forbidden: &[
+            "tool-signer",
+            "tool-execution",
+            "tool-engine",
+            "tool-rpc",
+            "tool-journal",
+            "tool-txfmt",
+            "tool-fees",
+            "tool-adapters",
+            "tool-market",
+            "tool-ledger",
+            "tool-risk",
+            "tool-strategy",
+            "tool-ingest",
+        ],
+        transitive: true,
+        because: "the operator API reads status and sends bounded commands; it must hold no keys, no execution clients and no trading state",
+    },
+    Rule {
         from: &["tool-risk"],
         forbidden: &[
             "tool-txfmt",

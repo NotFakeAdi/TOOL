@@ -34,10 +34,12 @@ use tool_types::{
 
 use crate::book::{Book, BookKind, Positions};
 use crate::builder::{self, BuildFailure, FeeInputs, SPL_TOKEN_ACCOUNT_RENT};
-use crate::control::{AuditEntry, Command, CommandError, KillScope};
 use crate::gate::LiveGate;
-use crate::status::{AttemptView, EngineStatus, LogEntry, StrategyView, WalletView};
 use crate::wallets::{WalletSpec, Wallets};
+use tool_protocol::control::{AuditEntry, Command, CommandError, KillScope, ModeArg};
+use tool_protocol::status::{
+    AttemptView, DecodeView, EngineStatus, LogEntry, PnlView, StrategyView, WalletView,
+};
 
 /// Everything the engine needs from the cluster for execution.
 pub trait Cluster {
@@ -205,6 +207,37 @@ pub struct Engine<S: Syncer> {
     next_attempt: BTreeMap<IntentId, u32>,
 }
 
+const fn mode_of(m: ModeArg) -> Mode {
+    match m {
+        ModeArg::Off => Mode::Off,
+        ModeArg::Paper => Mode::Paper,
+        ModeArg::Simulate => Mode::Simulate,
+        ModeArg::Live => Mode::Live,
+    }
+}
+
+fn pnl_view(r: &tool_ledger::PnlReport) -> PnlView {
+    PnlView {
+        realized: r.realized.to_string(),
+        fees: r.fees.to_string(),
+        tips: r.tips.to_string(),
+        transfer_fees: r.transfer_fees.to_string(),
+        rent_deposited: r.rent_deposited.to_string(),
+        net_realized: r.net_realized.to_string(),
+        unpriced: r
+            .unpriced
+            .iter()
+            .map(|u| {
+                (
+                    tool_chain_tx::pubkey_to_base58(&u.mint),
+                    u.units.to_string(),
+                    u.cost.to_string(),
+                )
+            })
+            .collect(),
+    }
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -359,7 +392,7 @@ impl<S: Syncer> Engine<S> {
         }
         self.log.push_back(LogEntry {
             slot: self.state.slot().0,
-            level,
+            level: level.to_owned(),
             message,
         });
     }
@@ -1585,7 +1618,7 @@ impl<S: Syncer> Engine<S> {
                 Ok(format!("kill engaged: {scope:?}"))
             }
             Command::SetMode { strategy, mode } => {
-                let mode = &Mode::from(*mode);
+                let mode = &mode_of(*mode);
                 let id = StrategyId(strategy.clone());
                 let index = self
                     .specs
@@ -1717,7 +1750,14 @@ impl<S: Syncer> Engine<S> {
             cluster: self.gate.cluster().name(),
             live_gate: self.gate.check(now_unix()).err().map(|e| e.to_string()),
             kill: format!("{:?}", self.global_kill()),
-            decode: self.state.stats().into(),
+            decode: {
+                let d = self.state.stats();
+                DecodeView {
+                    transactions: d.transactions,
+                    failures: d.failures,
+                    events: d.events,
+                }
+            },
             pools: self.state.pools().len(),
             strategies: self
                 .specs
@@ -1753,8 +1793,8 @@ impl<S: Syncer> Engine<S> {
                 .take(100)
                 .cloned()
                 .collect(),
-            live_pnl: (&self.live.report(&marks)).into(),
-            paper_pnl: (&self.paper.report(&marks)).into(),
+            live_pnl: pnl_view(&self.live.report(&marks)),
+            paper_pnl: pnl_view(&self.paper.report(&marks)),
             limits: format!("{:?}", self.risk.limits()),
             open_reservations: self.risk.open_count(),
             total_exposure: self.risk.total_exposure().get(),

@@ -39,17 +39,6 @@ pub enum ModeArg {
     Live,
 }
 
-impl From<ModeArg> for tool_types::Mode {
-    fn from(m: ModeArg) -> Self {
-        match m {
-            ModeArg::Off => Self::Off,
-            ModeArg::Paper => Self::Paper,
-            ModeArg::Simulate => Self::Simulate,
-            ModeArg::Live => Self::Live,
-        }
-    }
-}
-
 /// A command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -104,7 +93,7 @@ pub enum CommandError {
 }
 
 /// An audit record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
     /// Unix seconds.
     pub unix: u64,
