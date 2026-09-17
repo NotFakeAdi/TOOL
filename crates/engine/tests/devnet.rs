@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use tool_adapters::keys;
 use tool_chain_state::AccountRecord;
-use tool_engine::gate::{Cluster as ClusterId, DEVNET_GENESIS, LiveGate};
+use tool_engine::gate::{Cluster as ClusterId, DEVNET_GENESIS, LiveGate, MAINNET_GENESIS};
 use tool_engine::rpc_cluster::RpcCluster;
 use tool_engine::wallets::WalletSpec;
 use tool_engine::{Cluster, Engine, EngineConfig, EngineParts, StrategySlot};
@@ -47,7 +47,11 @@ use tool_wallet_graph::GraphConfig;
 const URL: &str = "https://api.devnet.solana.com";
 
 fn client() -> SolanaRpc {
-    SolanaRpc::new(Arc::new(HttpTransport::new(Duration::from_secs(30))), URL)
+    client_for(URL)
+}
+
+fn client_for(url: &str) -> SolanaRpc {
+    SolanaRpc::new(Arc::new(HttpTransport::new(Duration::from_secs(30))), url)
 }
 
 fn home() -> PathBuf {
@@ -504,14 +508,16 @@ fn market(rpc: &SolanaRpc, curve: Pubkey, mint: Pubkey) -> MarketState {
     state
 }
 
-#[test]
-#[ignore = "network: devnet simulation (no funds, no key)"]
-fn devnet_simulate_mode_builds_what_the_live_program_accepts() {
-    let rpc = client();
-    assert_eq!(rpc.genesis_hash().unwrap(), DEVNET_GENESIS, "not devnet");
+/// Simulate Mode against a live cluster: discover a curve and a real buyer,
+/// resolve state over RPC, run the engine's Simulate path (build with the
+/// buyer as fee payer, simulate unsigned bytes with signature verification
+/// off). Nothing is signed or submitted; no key exists.
+fn simulate_on(url: &str, genesis: &str, cluster: ClusterId, label: &str) {
+    let rpc = client_for(url);
+    assert_eq!(rpc.genesis_hash().unwrap(), genesis, "wrong cluster");
     let (curve, mint, trader) = discover(&rpc);
     println!(
-        "curve {} mint {} payer {}",
+        "{label}: curve {} mint {} payer {}",
         tool_chain_tx::pubkey_to_base58(&curve),
         tool_chain_tx::pubkey_to_base58(&mint),
         tool_chain_tx::pubkey_to_base58(&trader)
@@ -519,12 +525,12 @@ fn devnet_simulate_mode_builds_what_the_live_program_accepts() {
     let state = market(&rpc, curve, mint);
     state
         .resolve(&curve)
-        .unwrap_or_else(|e| panic!("devnet curve does not resolve: {e}"));
-    let dir = home().join(format!("sim-{}", std::process::id()));
+        .unwrap_or_else(|e| panic!("{label} curve does not resolve: {e}"));
+    let dir = home().join(format!("sim-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut engine = Engine::new(EngineParts {
         config: EngineConfig {
-            engine_id: "devnet-simulate".into(),
+            engine_id: format!("{label}-simulate"),
             max_attempts: 1,
             queue_ttl_slots: 300,
             stuck_slots: 3_000,
@@ -547,7 +553,7 @@ fn devnet_simulate_mode_builds_what_the_live_program_accepts() {
             strategy: Box::new(RoundTrip {
                 pool: curve,
                 mint,
-                spend: 1_000_000,
+                spend: 20_000_000,
                 bought: None,
                 filled: false,
                 sold: false,
@@ -559,7 +565,7 @@ fn devnet_simulate_mode_builds_what_the_live_program_accepts() {
         wallets: vec![WalletSpec {
             id: WalletId(1),
             pubkey: trader,
-            label: "devnet-trader".into(),
+            label: format!("{label}-trader"),
             max_mode: Mode::Simulate,
             max_queue: 2,
         }],
@@ -568,11 +574,11 @@ fn devnet_simulate_mode_builds_what_the_live_program_accepts() {
         format: Box::new(V0Format),
         fees: Box::new(TieredFeePolicy::default()),
         submission: Box::new(DefaultV1Submission),
-        gate: LiveGate::new(false, ClusterId::Devnet, dir.join("arm")),
+        gate: LiveGate::new(false, cluster, dir.join("arm")),
         metrics: Arc::new(Metrics::new()),
     });
     let cluster = RpcCluster {
-        rpc: client(),
+        rpc: client_for(url),
         jito: None,
     };
     // Risk needs the payer's balance: read it from chain into the live book.
@@ -586,4 +592,18 @@ fn devnet_simulate_mode_builds_what_the_live_program_accepts() {
     let attempt = status.attempts.first().expect("an attempt was simulated");
     assert_eq!(attempt.mode, "simulate");
     assert_eq!(attempt.outcome, "simulated_ok", "{:?}", status.log);
+}
+
+#[test]
+#[ignore = "network: devnet simulation (no funds, no key)"]
+fn devnet_simulate_mode_builds_what_the_live_program_accepts() {
+    simulate_on(URL, DEVNET_GENESIS, ClusterId::Devnet, "devnet");
+}
+
+#[test]
+#[ignore = "network: mainnet simulation only (public RPC, no key, nothing signed or sent)"]
+fn mainnet_simulate_mode_builds_what_the_live_program_accepts() {
+    let url = std::env::var("TOOL_MAINNET_RPC")
+        .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".into());
+    simulate_on(&url, MAINNET_GENESIS, ClusterId::Mainnet, "mainnet");
 }

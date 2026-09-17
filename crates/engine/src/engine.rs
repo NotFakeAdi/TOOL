@@ -1140,9 +1140,17 @@ impl<S: Syncer> Engine<S> {
             }),
         );
         self.release(work, Settlement::default());
+        // A simulation ends the intent: strategies learn it did not execute.
         for leg in &work.legs {
-            self.reject(&leg.intent.intent_id, &format!("simulated: {detail}"));
+            for s in &mut self.strategies {
+                s.strategy
+                    .on_rejected(&leg.intent.intent_id, &format!("simulated: {detail}"));
+            }
         }
+        self.note(
+            if ok { "info" } else { "warn" },
+            format!("intent {} simulated: {detail}", id.to_hex()),
+        );
         self.push_attempt(
             work,
             "simulate",
