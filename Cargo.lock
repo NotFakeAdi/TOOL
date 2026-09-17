@@ -5081,7 +5081,7 @@ dependencies = [
 name = "tool-exec-analytics"
 version = "0.1.0"
 dependencies = [
- "tool-errors",
+ "thiserror 2.0.20",
  "tool-types",
 ]
 
@@ -5197,7 +5197,7 @@ dependencies = [
 name = "tool-opportunity"
 version = "0.1.0"
 dependencies = [
- "tool-errors",
+ "tool-risk",
  "tool-types",
 ]
 
@@ -5227,7 +5227,6 @@ dependencies = [
 name = "tool-scanner"
 version = "0.1.0"
 dependencies = [
- "tool-errors",
  "tool-types",
 ]
 
@@ -5276,7 +5275,6 @@ dependencies = [
 name = "tool-token-intel"
 version = "0.1.0"
 dependencies = [
- "tool-errors",
  "tool-types",
 ]
 
@@ -5325,7 +5323,6 @@ dependencies = [
 name = "tool-wallet-graph"
 version = "0.1.0"
 dependencies = [
- "tool-errors",
  "tool-types",
 ]
 

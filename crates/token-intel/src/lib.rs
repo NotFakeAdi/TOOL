@@ -1,87 +1,286 @@
-//! Token intelligence. **Reserved: interfaces only** (ADR-025).
+//! Token intelligence: facts about mints, accumulated from observed events.
 //!
-//! Deferred because the sniper's immediate need is the safety verdict, which
-//! belongs to the adapters. Built when launch intelligence needs scoring
-//! beyond safe/unsafe.
+//! Every count covers what this process observed, not the token's life. A
+//! fact with no observation behind it is `None`: a mint whose balances were
+//! never seen has unknown holders, not zero; a mint whose launch was not
+//! observed has an unknown creator history.
 
-use tool_errors::NotSupported;
-use tool_types::{Amount, Pubkey};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// How much of an assessment is actually known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Confidence {
-    /// Nothing is known. Treated as unsafe, never as zero risk.
-    Unknown,
-    /// Some inputs were available.
-    Partial,
-    /// Every input was available.
-    Full,
+use tool_types::{MarketEvent, MarketPayload, ProtocolId, Pubkey, Slot, TokenFacts};
+
+#[derive(Clone, Debug, Default)]
+struct Mint {
+    creator: Option<Pubkey>,
+    launched: Option<Slot>,
+    protocol: Option<ProtocolId>,
+    /// Creator launches observed before this one; set at launch observation.
+    creator_prior: Option<(u32, u32)>,
+    migrated: bool,
+    buys: u32,
+    sells: u32,
+    balances: Option<BTreeMap<Pubkey, u64>>,
 }
 
-/// Whether a token can be sold at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sellable {
-    /// Believed sellable.
-    Yes,
-    /// Known unsellable.
-    No,
-    /// Not established. Behaves as `No`.
-    Unknown,
+/// The token intelligence store.
+#[derive(Clone, Debug, Default)]
+pub struct TokenIntel {
+    mints: BTreeMap<Pubkey, Mint>,
+    /// Creator → mints launched, in observation order.
+    creators: BTreeMap<Pubkey, Vec<Pubkey>>,
+    pools: BTreeMap<Pubkey, Pubkey>,
+    seen: BTreeSet<tool_types::EventKey>,
 }
 
-/// What is known about a mint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TokenAssessment {
-    /// The mint.
-    pub mint: Pubkey,
-    /// Sellability.
-    pub sellable: Sellable,
-    /// Share held by the top holders, in basis points.
-    pub holder_concentration_bps: Option<u16>,
-    /// Liquidity, where measurable.
-    pub liquidity: Option<Amount>,
-    /// How complete this assessment is.
-    pub confidence: Confidence,
-}
+impl TokenIntel {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Assesses mints.
-pub trait TokenIntel {
-    /// Assess a mint.
-    ///
-    /// # Errors
-    /// [`NotSupported`] while reserved.
-    fn assess(&self, mint: &Pubkey) -> Result<TokenAssessment, NotSupported>;
-}
+    /// Feed a normalized event. Repeated keys (certainty upgrades, replays)
+    /// are counted once.
+    pub fn observe(&mut self, event: &MarketEvent) {
+        if !self.seen.insert(event.key) {
+            return;
+        }
+        match &event.payload {
+            MarketPayload::PoolCreated {
+                protocol,
+                pool,
+                base_mint,
+                creator,
+                ..
+            } => {
+                self.pools.insert(*pool, *base_mint);
+                if self
+                    .mints
+                    .get(base_mint)
+                    .is_some_and(|m| m.launched.is_some())
+                {
+                    return;
+                }
+                let prior = creator.map(|c| {
+                    let launched = self.creators.get(&c).map_or(&[][..], Vec::as_slice);
+                    let migrated = launched
+                        .iter()
+                        .filter(|m| self.mints.get(m).is_some_and(|x| x.migrated))
+                        .count();
+                    (
+                        u32::try_from(launched.len()).unwrap_or(u32::MAX),
+                        u32::try_from(migrated).unwrap_or(u32::MAX),
+                    )
+                });
+                let m = self.mints.entry(*base_mint).or_default();
+                m.creator = *creator;
+                m.launched = Some(event.provenance.slot);
+                m.protocol = Some(*protocol);
+                m.creator_prior = prior;
+                if let Some(c) = creator {
+                    self.creators.entry(*c).or_default().push(*base_mint);
+                }
+            }
+            MarketPayload::Migration {
+                base_mint, pool, ..
+            } => {
+                self.mints.entry(*base_mint).or_default().migrated = true;
+                if let Some(p) = pool {
+                    self.pools.insert(*p, *base_mint);
+                }
+            }
+            MarketPayload::Swap {
+                pool,
+                base_is_input,
+                ..
+            } => {
+                if let Some(mint) = self.pools.get(pool) {
+                    let m = self.mints.entry(*mint).or_default();
+                    if *base_is_input {
+                        m.sells += 1;
+                    } else {
+                        m.buys += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
-/// The reserved implementation. Refuses.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ReservedTokenIntel;
+    /// Register the base mint of a pool whose creation was not observed.
+    pub fn register_pool(&mut self, pool: Pubkey, mint: Pubkey) {
+        self.pools.insert(pool, mint);
+    }
 
-impl TokenIntel for ReservedTokenIntel {
-    fn assess(&self, _mint: &Pubkey) -> Result<TokenAssessment, NotSupported> {
-        Err(NotSupported::new(
-            "token_intel::assess",
-            "reserved; adapters own the safety verdict until launch intelligence needs scoring",
-        ))
+    /// A token balance read from a transaction's post balances: the owner's
+    /// balance of `mint` as of that transaction.
+    pub fn observe_balance(&mut self, mint: Pubkey, owner: Pubkey, amount: u64) {
+        let balances = self
+            .mints
+            .entry(mint)
+            .or_default()
+            .balances
+            .get_or_insert_with(BTreeMap::new);
+        if amount == 0 {
+            balances.remove(&owner);
+        } else {
+            balances.insert(owner, amount);
+        }
+    }
+
+    /// Facts for a mint.
+    #[must_use]
+    pub fn facts(&self, mint: &Pubkey) -> TokenFacts {
+        let Some(m) = self.mints.get(mint) else {
+            return TokenFacts {
+                mint: *mint,
+                ..TokenFacts::default()
+            };
+        };
+        let traded = m.launched.is_some() || m.buys + m.sells > 0;
+        TokenFacts {
+            mint: *mint,
+            creator: m.creator,
+            launched_slot: m.launched,
+            observed_holders: m
+                .balances
+                .as_ref()
+                .map(|b| u32::try_from(b.len()).unwrap_or(u32::MAX)),
+            creator_prior_launches: m.creator_prior.map(|p| p.0),
+            creator_prior_migrations: m.creator_prior.map(|p| p.1),
+            buys: traded.then_some(m.buys),
+            sells: traded.then_some(m.sells),
+        }
+    }
+
+    /// Largest holders observed, descending, and the share of observed
+    /// balances they hold in bps. `None` when no balance was observed.
+    #[must_use]
+    pub fn top_holders(&self, mint: &Pubkey, n: usize) -> Option<(Vec<(Pubkey, u64)>, u16)> {
+        let balances = self.mints.get(mint)?.balances.as_ref()?;
+        let mut all: Vec<(Pubkey, u64)> = balances.iter().map(|(k, v)| (*k, *v)).collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let total: u128 = all.iter().map(|x| u128::from(x.1)).sum();
+        all.truncate(n);
+        let top: u128 = all.iter().map(|x| u128::from(x.1)).sum();
+        let share = (top * 10_000).checked_div(total).unwrap_or(0);
+        Some((all, u16::try_from(share).unwrap_or(10_000)))
+    }
+
+    /// Mints known, for listings.
+    pub fn mints(&self) -> impl Iterator<Item = &Pubkey> {
+        self.mints.keys()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tool_types::{
+        Amount, Certainty, EventKey, EventKind, EventProvenance, Signature, SourceId,
+    };
 
-    #[test]
-    fn assessment_refuses_rather_than_returning_an_empty_verdict() {
-        let err = ReservedTokenIntel
-            .assess(&Pubkey::default())
-            .expect_err("must refuse");
-        assert!(err.to_string().contains("token_intel::assess"), "got {err}");
+    fn event(n: u64, slot: u64, payload: MarketPayload) -> MarketEvent {
+        let mut s = [0u8; 64];
+        s[..8].copy_from_slice(&n.to_le_bytes());
+        MarketEvent {
+            key: EventKey {
+                kind: EventKind::Swap,
+                signature: Signature::new(s),
+                index: 0,
+            },
+            provenance: EventProvenance {
+                source_id: SourceId::Fixture,
+                certainty: Certainty::Confirmed,
+                slot: Slot(slot),
+                write_version: None,
+                recv_millis: 0,
+            },
+            payload,
+        }
+    }
+
+    fn created(n: u64, mint: u8, creator: u8) -> MarketEvent {
+        event(
+            n,
+            n * 10,
+            MarketPayload::PoolCreated {
+                protocol: ProtocolId::PumpFun,
+                pool: Pubkey::new([mint + 100; 32]),
+                base_mint: Pubkey::new([mint; 32]),
+                quote_mint: Pubkey::new([6; 32]),
+                creator: Some(Pubkey::new([creator; 32])),
+            },
+        )
     }
 
     #[test]
-    fn unknown_sellability_is_distinct_from_no() {
-        // The distinction matters: unknown must be *treated* as no without
-        // being *recorded* as a known negative.
-        assert_ne!(Sellable::Unknown, Sellable::No);
+    fn unknown_stays_unknown_until_observed() {
+        let intel = TokenIntel::new();
+        let f = intel.facts(&Pubkey::new([1; 32]));
+        assert_eq!(f.observed_holders, None);
+        assert_eq!(f.creator_prior_launches, None);
+        assert_eq!(f.buys, None);
+    }
+
+    #[test]
+    fn creator_history_counts_prior_launches_and_migrations() {
+        let mut intel = TokenIntel::new();
+        intel.observe(&created(1, 1, 50));
+        intel.observe(&event(
+            2,
+            15,
+            MarketPayload::Migration {
+                from: ProtocolId::PumpFun,
+                to: ProtocolId::PumpSwap,
+                base_mint: Pubkey::new([1; 32]),
+                pool: None,
+            },
+        ));
+        intel.observe(&created(3, 2, 50));
+        intel.observe(&created(3, 2, 50));
+        let f = intel.facts(&Pubkey::new([2; 32]));
+        assert_eq!(
+            (f.creator_prior_launches, f.creator_prior_migrations),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            intel.facts(&Pubkey::new([1; 32])).creator_prior_launches,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn swaps_and_balances_accumulate() {
+        let mut intel = TokenIntel::new();
+        intel.observe(&created(1, 1, 50));
+        let swap = |n, sell| {
+            event(
+                n,
+                20,
+                MarketPayload::Swap {
+                    protocol: ProtocolId::PumpFun,
+                    pool: Pubkey::new([101; 32]),
+                    trader: Pubkey::new([9; 32]),
+                    base_in: Amount::new(1, 6),
+                    quote_in: Amount::new(1, 9),
+                    base_is_input: sell,
+                },
+            )
+        };
+        intel.observe(&swap(2, false));
+        intel.observe(&swap(3, true));
+        intel.observe(&swap(3, true));
+        let mint = Pubkey::new([1; 32]);
+        intel.observe_balance(mint, Pubkey::new([9; 32]), 900);
+        intel.observe_balance(mint, Pubkey::new([8; 32]), 100);
+        intel.observe_balance(mint, Pubkey::new([7; 32]), 0);
+        let f = intel.facts(&mint);
+        assert_eq!(
+            (f.buys, f.sells, f.observed_holders),
+            (Some(1), Some(1), Some(2))
+        );
+        let (top, share) = intel.top_holders(&mint, 1).unwrap();
+        assert_eq!((top[0].1, share), (900, 9_000));
     }
 }
