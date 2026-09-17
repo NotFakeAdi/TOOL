@@ -24,14 +24,14 @@ mod harness;
 
 use std::collections::BTreeSet;
 
-use harness::{Recorded, Snapshot, Vm, changed, undeclared_writes};
+use harness::{Snapshot, Vm, changed, undeclared_writes};
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
 use solana_instruction::error::InstructionError;
 use solana_transaction_error::TransactionError;
 use tool_adapters::pda::associated_token_account;
 use tool_adapters::pump::curve::CurveSnapshot;
 use tool_adapters::pump::{self, layout};
-use tool_adapters::token_safety::{self, SafetyVerdict, Tristate};
+use tool_adapters::token_safety::{SafetyVerdict, Tristate};
 use tool_adapters::{
     BuildContext, FailureClass, PoolSnapshot as AnySnapshot, ProtocolAdapter, Quote, QuoteRequest,
     SwapAmount, SwapInstructions, keys,
@@ -92,51 +92,24 @@ struct Fixture {
 
 fn fixture(file: &'static str) -> Fixture {
     let snapshot = Snapshot::load_file("pump", file);
-    let (curve_key, state) = snapshot.sole(&keys::PUMP_PROGRAM, |d| {
-        layout::decode_bonding_curve(d).ok()
-    });
-    let (_, global) = snapshot.sole(&keys::PUMP_PROGRAM, |d| layout::decode_global(d).ok());
-    let (_, fee_config) = snapshot.sole(&keys::PUMP_FEES_PROGRAM, |d| {
-        layout::decode_fee_config(d).ok()
-    });
     let recorded = recorded_instruction_accounts(file);
     let base_mint = recorded[1];
-    let base: &Recorded = snapshot.get(&base_mint);
-    let base_info = token_safety::decode_mint(&base.owner, &base.data).expect("base mint");
-    let quote_mint = if state.quote_mint == Pubkey::default() {
-        keys::WSOL_MINT
-    } else {
-        state.quote_mint
-    };
+    // The production resolver: curve, global and fee config at their derived
+    // addresses, mints, fee tiers. Only the safety gate is lifted here.
+    let mut curve = tool_market::pump_curve(&snapshot, &base_mint).expect("curve resolves");
     assert_eq!(
-        recorded[2], quote_mint,
+        recorded[2], curve.quote_mint,
         "the recorded instruction's quote mint is the curve's"
     );
-    let quote: &Recorded = snapshot.get(&quote_mint);
-    let quote_info = token_safety::decode_mint(&quote.owner, &quote.data).expect("quote mint");
-    let fees = pump::curve::resolve_fees(&global, Some(&fee_config), &state, base_info.supply)
-        .expect("fees resolve");
     assert!(
-        !state.is_mayhem_mode,
+        !curve.state.is_mayhem_mode,
         "the recorded curves are not in mayhem mode"
     );
+    assert_eq!(curve.slot, Slot(snapshot.context_slot));
+    curve.base_safety = allow_all();
     Fixture {
         file,
-        curve: CurveSnapshot {
-            curve: curve_key,
-            base_mint,
-            quote_mint,
-            base_decimals: base_info.decimals,
-            quote_decimals: quote_info.decimals,
-            state,
-            fees,
-            base_safety: allow_all(),
-            base_token_program: base.owner,
-            quote_token_program: quote.owner,
-            slot: Slot(snapshot.context_slot),
-            fee_recipients: global.fee_recipients,
-            buyback_fee_recipients: global.buyback_fee_recipients,
-        },
+        curve,
         snapshot,
         user: Pubkey::new([9; 32]),
     }

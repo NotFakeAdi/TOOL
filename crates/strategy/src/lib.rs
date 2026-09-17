@@ -291,6 +291,7 @@ mod tests {
             strategy: StrategyId("s1".to_owned()),
             wallet: WalletId(wallet),
             base_mint: Pubkey::default(),
+            pool: Pubkey::default(),
             side: Side::Buy,
             size: Amount::new(1_000, 9),
             guard: Guard::MinOut(Amount::new(900, 6)),

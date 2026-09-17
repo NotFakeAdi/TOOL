@@ -52,9 +52,12 @@ pub struct SwapIntent {
     pub wallet: WalletId,
     /// Token being traded.
     pub base_mint: Pubkey,
+    /// Pool the strategy chose; the engine re-resolves and re-quotes it.
+    pub pool: Pubkey,
     /// Direction.
     pub side: Side,
-    /// Size, in base units of the input token.
+    /// Size: quote units spent for a buy, base units sold for a sell
+    /// (always exact-in).
     pub size: Amount,
     /// On-chain protection.
     pub guard: Guard,

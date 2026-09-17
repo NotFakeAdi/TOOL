@@ -23,9 +23,9 @@ use harness::{Snapshot, Vm, changed, undeclared_writes};
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
 use solana_instruction::error::InstructionError;
 use solana_transaction_error::TransactionError;
-use tool_adapters::pumpswap::pool::{PoolFees, PoolSnapshot};
+use tool_adapters::pumpswap::pool::PoolSnapshot;
 use tool_adapters::pumpswap::{build, layout};
-use tool_adapters::token_safety::{self, SafetyVerdict, Tristate};
+use tool_adapters::token_safety::{SafetyVerdict, Tristate};
 use tool_adapters::{
     BuildContext, PoolSnapshot as AnySnapshot, ProtocolAdapter, Quote, QuoteRequest, SwapAmount,
     SwapInstructions, keys,
@@ -87,59 +87,18 @@ struct Fixture {
 
 fn fixture(file: &'static str) -> Fixture {
     let snapshot = Snapshot::load_file("pumpswap", file);
-    let (pool_key, state) = snapshot.sole(&keys::PUMP_AMM_PROGRAM, |d| layout::decode_pool(d).ok());
-    let (_, global) = snapshot.sole(&keys::PUMP_AMM_PROGRAM, |d| {
-        layout::decode_global_config(d).ok()
-    });
-    let base_reserve = token_amount(&snapshot.get(&state.base_token_account).data);
-    let quote_reserve = token_amount(&snapshot.get(&state.quote_token_account).data);
-    let base_mint_account = snapshot.get(&state.base_mint);
-    let quote_mint_account = snapshot.get(&state.quote_mint);
-    let base_info = token_safety::decode_mint(&base_mint_account.owner, &base_mint_account.data)
-        .expect("base mint");
-    let quote_info = token_safety::decode_mint(&quote_mint_account.owner, &quote_mint_account.data)
-        .expect("quote mint");
-    // The fee config lives with the pump fees program.
-    let (_, fee_config) = snapshot.sole(&keys::PUMP_FEES_PROGRAM, |d| {
-        tool_adapters::pump::layout::decode_fee_config(d).ok()
-    });
-    let is_pump_pool = {
-        let (authority, _) = tool_adapters::pda::find_program_address(
-            &[b"pool-authority", state.base_mint.as_bytes()],
-            &keys::PUMP_PROGRAM,
-        )
-        .expect("pool authority");
-        authority == state.creator
-    };
-    let fees: PoolFees = tool_adapters::pumpswap::pool::resolve_fees(
-        &global,
-        Some(&fee_config),
-        &state,
-        base_reserve,
-        quote_reserve,
-        base_info.supply,
-        is_pump_pool,
-    )
-    .expect("fees resolve");
+    let (pool_key, _) = snapshot.sole(&keys::PUMP_AMM_PROGRAM, |d| layout::decode_pool(d).ok());
+    // The production resolver; only the safety gate is lifted here.
+    let mut pool = tool_market::pumpswap_pool(&snapshot, &pool_key).expect("pool resolves");
+    assert_eq!(pool.slot, Slot(snapshot.context_slot));
+    assert_eq!(
+        pool.base_reserve,
+        token_amount(&snapshot.get(&pool.state.base_token_account).data)
+    );
+    pool.base_safety = allow_all();
     Fixture {
         file,
-        pool: PoolSnapshot {
-            pool: pool_key,
-            state,
-            base_reserve,
-            quote_reserve,
-            base_decimals: base_info.decimals,
-            quote_decimals: quote_info.decimals,
-            fees,
-            base_safety: allow_all(),
-            buys_disabled: global.buys_disabled(),
-            sells_disabled: global.sells_disabled(),
-            slot: Slot(snapshot.context_slot),
-            protocol_fee_recipients: global.protocol_fee_recipients.clone(),
-            buyback_fee_recipients: global.buyback_fee_recipients.clone(),
-            base_token_program: base_mint_account.owner,
-            quote_token_program: quote_mint_account.owner,
-        },
+        pool,
         snapshot,
         user: Pubkey::new([9; 32]),
         user_base: Pubkey::new([10; 32]),

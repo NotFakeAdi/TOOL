@@ -178,14 +178,7 @@ pub struct AccountView<'a> {
     pub slot: Slot,
 }
 
-/// Exactly what the trader fixes; the other side floats within the guard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SwapAmount {
-    /// Spend exactly this much input.
-    ExactIn(u64),
-    /// Receive exactly this much output.
-    ExactOut(u64),
-}
+pub use tool_types::SwapAmount;
 
 /// A request for a quote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

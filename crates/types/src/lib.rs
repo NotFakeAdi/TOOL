@@ -11,6 +11,7 @@ pub mod clock;
 pub mod event;
 pub mod ids;
 pub mod intent;
+pub mod market;
 pub mod mode;
 pub mod programs;
 pub mod tx;
@@ -23,4 +24,5 @@ pub use event::{
 };
 pub use ids::{IntentId, Pubkey, Signature, Slot, StrategyId, WalletId};
 pub use intent::{Fill, Guard, Side, SwapIntent};
+pub use market::{PoolFacts, QuoteFacts, SwapAmount, TokenFacts, Tristate};
 pub use mode::Mode;

@@ -406,16 +406,7 @@ pub fn decode_mint(owner: &Pubkey, data: &[u8]) -> Result<MintInfo, MintError> {
     Ok(info)
 }
 
-/// Yes, no, or unknown — and unknown behaves as no.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tristate {
-    /// Known to hold.
-    Yes,
-    /// Known not to hold.
-    No,
-    /// Cannot be determined; callers must treat as `No`.
-    Unknown,
-}
+pub use tool_types::Tristate;
 
 /// Something that stops a token being sold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

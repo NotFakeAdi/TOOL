@@ -4985,6 +4985,7 @@ dependencies = [
  "solana-transaction-error",
  "tool-adapters",
  "tool-chain-tx",
+ "tool-market",
  "tool-token-safety",
  "tool-types",
 ]
@@ -5168,6 +5169,19 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.20",
  "tool-adapters",
+ "tool-chain-tx",
+ "tool-types",
+]
+
+[[package]]
+name = "tool-market"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tool-adapters",
+ "tool-chain-state",
  "tool-chain-tx",
  "tool-types",
 ]

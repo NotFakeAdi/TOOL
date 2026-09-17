@@ -1,0 +1,21 @@
+[package]
+name = "tool-market"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Resolves executable pool snapshots and strategy-facing facts from cached accounts."
+
+[lints]
+workspace = true
+
+[dependencies]
+tool-adapters.workspace = true
+tool-chain-state.workspace = true
+tool-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tool-chain-tx.workspace = true
+base64.workspace = true
+serde_json.workspace = true

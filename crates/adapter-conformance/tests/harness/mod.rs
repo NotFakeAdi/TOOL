@@ -433,3 +433,15 @@ pub fn undeclared_writes(lock_set: &LockSet, written: &[Pubkey], payer: &Pubkey)
         .copied()
         .collect()
 }
+
+impl tool_market::AccountSource for Snapshot {
+    fn account(&self, key: &Pubkey) -> Option<tool_adapters::AccountView<'_>> {
+        self.accounts.get(key).map(|a| tool_adapters::AccountView {
+            pubkey: a.pubkey,
+            owner: a.owner,
+            lamports: a.lamports,
+            data: &a.data,
+            slot: tool_types::Slot(self.context_slot),
+        })
+    }
+}

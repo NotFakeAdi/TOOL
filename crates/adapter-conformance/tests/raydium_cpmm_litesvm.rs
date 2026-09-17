@@ -18,12 +18,12 @@ use solana_instruction::error::InstructionError;
 use solana_transaction_error::TransactionError;
 use tool_adapters::raydium_cpmm::layout;
 use tool_adapters::raydium_cpmm::pool::PoolSnapshot;
-use tool_adapters::token_safety::{self, MintInfo, SafetyVerdict};
+use tool_adapters::token_safety::{self, SafetyVerdict};
 use tool_adapters::{
     BuildContext, PoolSnapshot as AnySnapshot, ProtocolAdapter, QuoteRequest, SwapAmount, keys,
     orient,
 };
-use tool_types::{Pubkey, Side, Slot};
+use tool_types::{Pubkey, Side};
 
 /// CPMM's `ExceededSlippage`.
 const EXCEEDED_SLIPPAGE: u32 = 6005;
@@ -36,20 +36,6 @@ struct Fixture {
     user_base: Pubkey,
     user_quote: Pubkey,
     base_mint: Pubkey,
-}
-
-fn token_amount(data: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[64..72]);
-    u64::from_le_bytes(buf)
-}
-
-fn mint_of(snapshot: &Snapshot, key: &Pubkey) -> (MintInfo, SafetyVerdict) {
-    let account = snapshot.get(key);
-    let info =
-        token_safety::decode_mint(&account.owner, &account.data).expect("recorded mint decodes");
-    let verdict = token_safety::assess(&info);
-    (info, verdict)
 }
 
 fn permissive(verdict: &SafetyVerdict) -> SafetyVerdict {
@@ -69,27 +55,12 @@ fn fixture() -> Fixture {
     let (pool_key, state) = snapshot.sole(&keys::RAYDIUM_CPMM_PROGRAM, |d| {
         layout::decode_pool_state(d).ok()
     });
-    let (_, config) = snapshot.sole(&keys::RAYDIUM_CPMM_PROGRAM, |d| {
-        layout::decode_amm_config(d).ok()
-    });
-    let vault_0 = token_amount(&snapshot.get(&state.token_0_vault).data);
-    let vault_1 = token_amount(&snapshot.get(&state.token_1_vault).data);
-    let (mint_0, safety_0) = mint_of(&snapshot, &state.token_0_mint);
-    let (mint_1, safety_1) = mint_of(&snapshot, &state.token_1_mint);
+    // The production resolver; only the safety gate is lifted here.
+    let mut pool = tool_market::raydium_cpmm(&snapshot, &pool_key).expect("pool resolves");
+    assert_eq!(pool.epoch, snapshot.context_slot / 432_000);
+    pool.safety_0 = permissive(&pool.safety_0);
+    pool.safety_1 = permissive(&pool.safety_1);
     let (base_mint, _quote_mint, _side) = orient(state.token_0_mint, state.token_1_mint);
-    let pool = PoolSnapshot {
-        pool: pool_key,
-        state,
-        config,
-        vault_0,
-        vault_1,
-        mint_0,
-        mint_1,
-        safety_0: permissive(&safety_0),
-        safety_1: permissive(&safety_1),
-        epoch: snapshot.context_slot / 432_000,
-        slot: Slot(snapshot.context_slot),
-    };
     Fixture {
         snapshot,
         pool_key,
