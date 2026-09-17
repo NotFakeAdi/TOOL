@@ -248,7 +248,7 @@ fn an_engine_built_buy_and_sell_execute_and_the_buy_fills_the_quote_exactly() {
     );
     let before = vm.lamports(&user);
     let result = vm.svm.send_transaction(to_versioned(&bytes));
-    let meta =
+    let _ =
         result.unwrap_or_else(|e| panic!("buy failed: {:?}\n{}", e.err, e.meta.logs.join("\n")));
     let received = vm.token_balance(&base_ata).unwrap();
     assert_eq!(received, quote.amount_out, "exact base-unit fill");
