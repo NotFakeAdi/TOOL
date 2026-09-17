@@ -1,0 +1,4 @@
+# Recorded fixtures are hashed (blake3) in their manifests; git must store
+# and check them out byte for byte, never converting line endings.
+fixtures/** -text
+*.so binary

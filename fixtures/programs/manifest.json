@@ -1,0 +1,80 @@
+{
+  "entries": [
+    {
+      "blake3": "46effddd1187134dbbc0392a9eab9dd0bcb7023aa7f9cb87ea10b9e5bc430e84",
+      "bytes": 1642768,
+      "endpoint": "https://api.mainnet-beta.solana.com",
+      "fetched_at_slot": 447445209,
+      "file": "pump.so",
+      "last_deploy_slot": 447228373,
+      "method": "getAccountInfo(program) -> getAccountInfo(programdata), 45-byte loader-v3 header stripped",
+      "name": "pump",
+      "program_id": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+      "programdata": "B5MvUwXdiW1NMM6QFFD3ssPKBujD4zMohncbM73Z2BQu",
+      "programdata_bytes": 10485715,
+      "recorded_at_unix": 1789537242,
+      "trimmed": "to the end of the ELF section-header table; the rest of the program-data account is zero padding"
+    },
+    {
+      "blake3": "57deea7b816487fd33b4fc09f0cbf45bcbbb90c08e654a0bc177f8ea11ab56f0",
+      "bytes": 1041896,
+      "endpoint": "https://api.mainnet-beta.solana.com",
+      "fetched_at_slot": 447445230,
+      "file": "pump-amm.so",
+      "last_deploy_slot": 446462733,
+      "method": "getAccountInfo(program) -> getAccountInfo(programdata), 45-byte loader-v3 header stripped",
+      "name": "pump-amm",
+      "program_id": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+      "programdata": "6naEzKeUuFh1Jeeu51NXQgr5qkXgXtc9WKNct4xynVJc",
+      "programdata_bytes": 10485715,
+      "recorded_at_unix": 1789537249,
+      "trimmed": "to the end of the ELF section-header table; the rest of the program-data account is zero padding"
+    },
+    {
+      "blake3": "58bad364f988269c181a2425bb0f850a69824dca08e69a37c6a292791ca32de0",
+      "bytes": 847544,
+      "endpoint": "https://api.mainnet-beta.solana.com",
+      "fetched_at_slot": 447445252,
+      "file": "pump-fees.so",
+      "last_deploy_slot": 446465969,
+      "method": "getAccountInfo(program) -> getAccountInfo(programdata), 45-byte loader-v3 header stripped",
+      "name": "pump-fees",
+      "program_id": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+      "programdata": "75Uu23mqWBb8LM8vDppqC1mQAnCcBuLXhVaDezVMQLRw",
+      "programdata_bytes": 948944,
+      "recorded_at_unix": 1789537254,
+      "trimmed": "to the end of the ELF section-header table; the rest of the program-data account is zero padding"
+    },
+    {
+      "blake3": "4ddfc49ae1ead3be9a9f662dfdc0b1926e24ba0706e381cceacc7f5e1079e1b3",
+      "bytes": 689024,
+      "endpoint": "https://api.mainnet-beta.solana.com",
+      "fetched_at_slot": 447445263,
+      "file": "raydium-cpmm.so",
+      "last_deploy_slot": 445763504,
+      "method": "getAccountInfo(program) -> getAccountInfo(programdata), 45-byte loader-v3 header stripped",
+      "name": "raydium-cpmm",
+      "program_id": "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+      "programdata": "DMawCQzbgNTmbzaESc7o6pvL1KAeetY8zA7jNpzntHhU",
+      "programdata_bytes": 793824,
+      "recorded_at_unix": 1789537258,
+      "trimmed": "to the end of the ELF section-header table; the rest of the program-data account is zero padding"
+    },
+    {
+      "blake3": "4116a8805ccbfc1f18e7b5bdf82e7db888996e6deaa4233a739b658a5eaea479",
+      "bytes": 308616,
+      "endpoint": "https://api.mainnet-beta.solana.com",
+      "fetched_at_slot": 447445275,
+      "file": "raydium-amm-v4.so",
+      "last_deploy_slot": 445763204,
+      "method": "getAccountInfo(program) -> getAccountInfo(programdata), 45-byte loader-v3 header stripped",
+      "name": "raydium-amm-v4",
+      "program_id": "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+      "programdata": "A7ZG7ByDi8DpzT9Ab7CiXhvgYTJQmaDPJkMDoPitaCQV",
+      "programdata_bytes": 1406384,
+      "recorded_at_unix": 1789537261,
+      "trimmed": "to the end of the ELF section-header table; the rest of the program-data account is zero padding"
+    }
+  ],
+  "kind": "programs"
+}

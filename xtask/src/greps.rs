@@ -71,6 +71,25 @@ pub const GREP_RULES: &[GrepRule] = &[
         allowed_in: &[],
         because: "key material must have no serialization path",
     },
+    GrepRule {
+        needles: &[
+            "Keypair",
+            "solana_signer",
+            "sendTransaction",
+            "sendBundle",
+            "ureq",
+            "reqwest",
+            "TcpStream",
+        ],
+        applies_to: &[
+            "crates/adapters/",
+            "crates/chain-tx/",
+            "crates/token-safety/",
+            "crates/adapter-conformance/",
+        ],
+        allowed_in: &[],
+        because: "Phase 2 is non-executing: adapters and their execution tests hold no keys, open no connections and submit nothing",
+    },
 ];
 
 /// Scan in-memory files against the rules.

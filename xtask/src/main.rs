@@ -11,7 +11,10 @@ mod greps;
 mod metadata;
 mod rules;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use tool_storage_guard::{Bytes, Floors, Verdict};
 
 fn main() -> ExitCode {
     let command = std::env::args()
@@ -21,9 +24,63 @@ fn main() -> ExitCode {
         "check" => run_check(),
         "check-deps" => run_deps(),
         "check-greps" => run_greps(),
+        "storage" => run_storage(),
         other => {
-            eprintln!("unknown command '{other}'; expected check | check-deps | check-greps");
+            eprintln!(
+                "unknown command '{other}'; expected check | check-deps | check-greps | storage"
+            );
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Report host-drive headroom and the size of everything this workspace
+/// writes, and fail below the refusal floor.
+///
+/// The host drive is `/mnt/c` when it exists (WSL: the virtual disk lives
+/// there, so that is the real ceiling) and the workspace otherwise (CI).
+fn run_storage() -> ExitCode {
+    let floors = Floors::default();
+    let host = if Path::new("/mnt/c").is_dir() {
+        PathBuf::from("/mnt/c")
+    } else {
+        PathBuf::from(".")
+    };
+    let space = match tool_storage_guard::disk_space(&host) {
+        Ok(space) => space,
+        Err(err) => {
+            eprintln!("xtask: storage measurement failed, which is itself a failure: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "storage: host {} free {} of {} (warn < {}, refuse < {})",
+        host.display(),
+        Bytes(space.available),
+        Bytes(space.size),
+        Bytes(floors.warn),
+        Bytes(floors.fail)
+    );
+    let target =
+        std::env::var("CARGO_TARGET_DIR").map_or_else(|_| PathBuf::from("target"), PathBuf::from);
+    for (label, path) in [
+        ("build dir", target),
+        ("fixtures", PathBuf::from("fixtures")),
+    ] {
+        match tool_storage_guard::tree_size(&path) {
+            Ok(size) => println!("storage: {label} {} = {}", path.display(), Bytes(size)),
+            Err(err) => println!("storage: {label} {} not measured: {err}", path.display()),
+        }
+    }
+    match floors.classify(space) {
+        Verdict::Ok => ExitCode::SUCCESS,
+        Verdict::Low => {
+            println!("storage: WARNING free space is below the warning floor");
+            ExitCode::SUCCESS
+        }
+        Verdict::Critical => {
+            eprintln!("storage: CRITICAL free space is below the refusal floor");
+            ExitCode::FAILURE
         }
     }
 }

@@ -555,3 +555,97 @@ crate and its tests — the same mechanical style as the no-`f64` rule.
 
 **Wrong if.** The future format never ships, in which case we carry one small
 indirection for nothing. That is a cheap bet against a documented change.
+
+---
+
+## ADR-028 — Adapters read a normalized transaction, never a provider format
+
+**Decision.** Protocol adapters consume `tool_chain_tx::ChainTransaction`: a
+fully decoded message (legacy, v0 and SIMD-0385 v1), resolved account keys,
+the instruction tree with stack heights, log frames aligned to invocations,
+and balance changes. Adapters never see RPC JSON or Yellowstone protobuf.
+Each adapter recognises its own instructions and events and produces
+`Observed` values; there is no shared parser that knows every protocol.
+
+**Why.** It is the pipeline the operator specified — raw chain data →
+normalized transaction → adapter → normalized market event — and it keeps a
+provider change out of protocol code. It also lets one corpus test every
+adapter without any network.
+
+**Rejected.**
+- *A universal protocol-aware transaction parser.* Every protocol change would
+  touch a shared component; the operator ruled it out explicitly.
+- *Adapters decoding provider formats directly.* Each adapter would carry RPC
+  and gRPC parsing, twice over.
+
+**Accepted cost.** Only the RPC `getTransaction` conversion exists so far. The
+Yellowstone protobuf → `ChainTransaction` conversion is not built (Phase 2
+report §5); until it is, adapters are proven on RPC-sourced transactions only.
+
+---
+
+## ADR-029 — Adapter decoding fails closed on trades it cannot read
+
+**Decision.** A trade event (pump `TradeEvent`, PumpSwap `BuyEvent`/`SellEvent`,
+CPMM `SwapEvent`) or a trade `ray_log` emitted by an instruction the adapter
+does not recognise is a `DecodeError::UnsupportedLayout`, not a skipped
+instruction.
+
+**Why.** Adapters find swaps by instruction. A program upgrade that adds a
+trade instruction would otherwise make real trades — and the reserve changes
+they cause — silently vanish. This is not hypothetical: the check found
+PumpSwap's `boost_buy_and_burn`, a reserve-moving buy the adapter had been
+ignoring, in the recorded corpus on its first run.
+
+**Rejected.** *Decode events without instructions.* The instruction carries
+the request and the guard, and cross-checking the two is what catches a
+misread layout.
+
+**Accepted cost.** An upgrade that adds a trade instruction stops that
+adapter's decoding until it is supported — the §4 "pause the venue" outcome
+in [04-protocol-adapters.md](04-protocol-adapters.md), intentionally.
+
+---
+
+## ADR-030 — Execution evidence comes from dumped programs in LiteSVM, in a test-only crate
+
+**Decision.** Adapter-built instructions run in LiteSVM 0.16 against program
+bytes dumped from mainnet (`fixtures/programs/`, loader-v3 program data with
+the ELF trimmed to its section-header table) and accounts recorded in a single
+`getMultipleAccounts` call. The harness lives in `tool-adapter-conformance`,
+which has no library and which nothing may depend on (xtask
+`TEST_ONLY_CRATES`). Transactions carry zero signatures with signature
+verification off: no key is created, loaded or used.
+
+**Why.** It is the smallest reliable way to prove a built instruction is
+accepted by the real program and fills exactly the quoted amount, with no
+Solana CLI, no validator and no network. Keeping the agave runtime in a
+test-only crate keeps it out of every shipping dependency graph.
+
+**Rejected.**
+- *`solana-test-validator`.* Needs the CLI and minutes per run.
+- *Devnet.* Requires real signing, excluded by the operator for Phase 2; and
+  devnet programs and state differ from mainnet's.
+
+**Accepted cost.** LiteSVM's defaults are not mainnet's; the harness sets rent
+to the SIMD-0194 rate observed on chain (5 080 lamports/byte) and a fixed
+clock. Recorded snapshots can omit accounts that rotate (fee recipients);
+where a test completes one, it says so.
+
+---
+
+## ADR-031 — Fixtures record their provenance and are hash-checked
+
+**Decision.** Every recorded file is listed in a manifest with its blake3
+hash, the endpoint, the RPC methods and parameters, the selection rule and the
+slot range; tests refuse unlisted or modified files. Recording checks free
+disk space against a floor (8 GiB refuse, 15 GiB warn) and a 64 MiB per-run
+cap. Fixtures are stored byte for byte (`.gitattributes`: `-text`).
+
+**Why.** A corpus test is only evidence if the corpus is what was recorded.
+The free public RPC was approved for fixture recording only, so where each
+file came from must be checkable, and recording must not silently fill the
+host disk.
+
+**Rejected.** *Anonymous JSON dumps.* Nothing would stop an edited fixture
+from "proving" a wrong implementation.

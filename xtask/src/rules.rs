@@ -176,6 +176,26 @@ pub const RULES: &[Rule] = &[
         because: "infrastructure must not depend on the policy layers above it",
     },
     Rule {
+        from: &["tool-adapters", "tool-chain-tx", "tool-token-safety"],
+        forbidden: &[
+            "tool-signer",
+            "tool-execution",
+            "tool-strategy",
+            "tool-risk",
+            "tool-bus",
+            "tool-ingest",
+            "tool-fixture-recorder",
+        ],
+        transitive: true,
+        because: "protocol adapters decode, quote and build unsigned instructions from data handed to them; they must not reach keys, submission, policy, transport or the network",
+    },
+    Rule {
+        from: &["tool-chain-tx", "tool-token-safety"],
+        forbidden: &["tool-adapters"],
+        transitive: true,
+        because: "the normalized transaction and token-safety layers sit below the protocol adapters (raw chain data -> normalized transaction -> adapter)",
+    },
+    Rule {
         from: &["tool-chain-state", "tool-blockhash"],
         forbidden: &["tool-ingest", "tool-txfmt", "tool-fees", "tool-execution"],
         transitive: true,
@@ -184,7 +204,12 @@ pub const RULES: &[Rule] = &[
 ];
 
 /// Crates that may never appear as a normal (non-dev) dependency.
-pub const TEST_ONLY_CRATES: &[&str] = &["tool-testkit", "tool-txfmt-fixture"];
+pub const TEST_ONLY_CRATES: &[&str] = &[
+    "tool-testkit",
+    "tool-txfmt-fixture",
+    "tool-fixture-recorder",
+    "tool-adapter-conformance",
+];
 
 /// Find every rule violation in `edges`.
 #[must_use]

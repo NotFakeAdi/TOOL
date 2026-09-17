@@ -191,3 +191,81 @@ Protocols change layouts without warning. Three defences:
 
 A paused adapter still allows *exits* through a different venue if one exists,
 because being unable to sell is worse than being unable to buy.
+
+---
+
+## 5. As built in Phase 2
+
+### 5.1 The interface, as implemented
+
+`crates/adapters` implements the §1 contract with these differences, each for
+a reason found while building it:
+
+| §1 sketch | As built | Why |
+|---|---|---|
+| `decode_tx(&TxView)` | `decode_transaction(&ChainTransaction) -> Vec<Observed>` | Ingest's `TransactionView` carries no instructions, data or logs; adapters need the full normalized transaction (ADR-028) |
+| `PoolState` with generic reserves | `PoolSnapshot` enum, one exact snapshot type per protocol | Each program prices from different state (virtual reserves, boost, accrued fees, `need_take_pnl`, transfer-fee schedules); a generic shape would lose exactness |
+| `lock_set(pool, ctx)` | `LockSet` returned with `build_swap`'s instructions | The lock set is derived from the exact accounts built, so it cannot drift from them |
+| `classify_error(err, logs)` | `classify_failure(&ChainTransaction)` | Attribution needs the failing invocation, not just the error |
+| `SafetyVerdict` fields | `sellable`, `blocks`, `unknown`, `risks` | Extensions are listed as found; any unknown extension makes the verdict `Unknown`, which blocks |
+
+`quote` is pure and integer-only; `Quote::derive_guard` floors a minimum
+output and ceils a maximum input. `build_swap` refuses a quote from another
+snapshot (pool and slot must match) and another protocol's snapshot.
+
+### 5.2 Facts established from recorded transactions and execution
+
+Each item below is held by a test; none is taken from documentation alone.
+
+**Chain format.** Mainnet carries SIMD-0385 v1 transactions; `getTransaction`
+needs `maxSupportedTransactionVersion: 1` or it rejects them. Rent follows
+SIMD-0194 at 5 080 lamports/byte: a newly created zero-byte creator vault was
+topped up to 650 240 = 128 × 5 080 lamports.
+
+**pump.fun.**
+- Fees: protocol and creator fees are ceiled on the quote amount; the buyback
+  share is `floor(protocol × buyback_bps / 10⁴)` and is part of the protocol
+  fee.
+- `buy_exact_sol_in` / `buy_exact_quote_in_v2`: `net = floor(spend × 10⁴ /
+  (10⁴ + bps))`, fees ceiled on `net` with any excess shaved from `net`, tokens
+  priced from `net − 1`. This contradicts the published client helper; the
+  chain agrees with this form on all 21 recorded cases.
+- `buy_v2` for more tokens than `real_token_reserves` fails with
+  `NotEnoughTokensToBuy` (6021); the adapter refuses such a quote.
+- Trades by the mayhem agent program are fee-free and privileged; they are
+  decoded and balance-checked but not quotable.
+- v2 instructions are built for SOL-quoted curves (wrapped SOL, SPL Token,
+  native lamports moved) and token-quoted curves alike; the built account list
+  equals the recorded mainnet instruction at every non-rotating position.
+
+**PumpSwap.**
+- Events carry **pre-trade** reserves; effective quote reserve = vault +
+  `virtual_quote_reserves` (boost). LP, protocol and creator fees are each
+  ceiled; the LP fee stays in the pool.
+- For `buy_exact_quote_in`, `quote_amount` is the gross spend and
+  `user_quote_amount` the net — the reverse of `buy`/`sell` (71/71 recorded).
+- Trailing accounts: `pool_v2` is passed only for pools whose base mint is not
+  wrapped SOL, then a buyback recipient and its quote ATA. Evidence: 127/127
+  recorded WSOL-base trades omit it and 131/133 others pass it; both forms
+  execute in LiteSVM; and during development, passing it on a WSOL-base pool
+  failed with `BuybackFeeRecipientNotAuthorized` (6053) — the program read it
+  as the buyback recipient. The program's own rule is not public.
+- `boost_buy_and_burn` is a fee-free buy by the boost vault authority that
+  moves reserves; it is observed as a swap.
+
+**Raydium CPMM.** Trade fee ceiled, protocol/fund shares floored, creator fee
+on input or output per pool; reserves are vault balances minus accrued
+protocol, fund and creator fees; Token-2022 transfer fees apply to input
+before the curve and are withheld from output (225 recorded events with
+non-zero transfer fees, all exact).
+
+**Raydium AMM v4.** `fee = ceil(in × num / den)`; `out = floor((in − fee) ×
+R_out / (R_in + in − fee))`; exact-output grosses up with two ceilings. The
+v2 swap (8 accounts) rewrites only `recent_epoch` on the AMM account, so the
+vaults, not the AMM account, show the write.
+
+### 5.3 Status of the §3 criteria
+
+See [phases/02-protocol-adapters.md](phases/02-protocol-adapters.md) §4.
+Criterion 8 (devnet round trip) is not met: Phase 2 was non-executing by
+operator decision.

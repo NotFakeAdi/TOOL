@@ -1,0 +1,25 @@
+[package]
+name = "tool-fixture-recorder"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Offline fixture recording from a JSON-RPC endpoint. A development tool: never linked into the engine."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fixture-recorder"
+path = "src/main.rs"
+
+[dependencies]
+tool-chain-tx.workspace = true
+tool-types.workspace = true
+tool-storage-guard.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bs58.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq = { workspace = true }

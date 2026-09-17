@@ -1,0 +1,211 @@
+{
+  "blockTime": 1789536969,
+  "meta": {
+    "computeUnitsConsumed": 61949,
+    "costUnits": 68239,
+    "err": {
+      "InstructionError": [
+        3,
+        {
+          "Custom": 6042
+        }
+      ]
+    },
+    "fee": 170000,
+    "innerInstructions": [
+      {
+        "index": 2,
+        "instructions": [
+          {
+            "accounts": [
+              17
+            ],
+            "data": "84eT",
+            "programIdIndex": 11,
+            "stackHeight": 2
+          },
+          {
+            "accounts": [
+              0,
+              1
+            ],
+            "data": "111157Vt9WuCLrLm8Bv7v3tbuxTXo5Bq7vv6Fb1ngBYUyZPEU62jGZ4xnkMV46KCckXWDq",
+            "programIdIndex": 8,
+            "stackHeight": 2
+          },
+          {
+            "accounts": [
+              1
+            ],
+            "data": "P",
+            "programIdIndex": 11,
+            "stackHeight": 2
+          },
+          {
+            "accounts": [
+              1,
+              17
+            ],
+            "data": "6Xkq3nAZQJyZcZnjEkzsRiYZ4h4DDARLypaE92ZwSjxtD",
+            "programIdIndex": 11,
+            "stackHeight": 2
+          }
+        ]
+      },
+      {
+        "index": 3,
+        "instructions": [
+          {
+            "accounts": [
+              14,
+              9
+            ],
+            "data": "KX69VKtJ7u4E9BefQpZEqYJAWsQ6eZ9eWWiVZKZzDzRtk7RRCvsTmydmfBpXUTuAB7sisYPJYnb8dV",
+            "programIdIndex": 12,
+            "stackHeight": 2
+          }
+        ]
+      }
+    ],
+    "loadedAddresses": {
+      "readonly": [],
+      "writable": []
+    },
+    "logMessages": [
+      "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+      "Program ComputeBudget111111111111111111111111111111 success",
+      "Program ComputeBudget111111111111111111111111111111 invoke [1]",
+      "Program ComputeBudget111111111111111111111111111111 success",
+      "Program ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL invoke [1]",
+      "Program log: CreateIdempotent",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb invoke [2]",
+      "Program log: Instruction: GetAccountDataSize",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb consumed 1523 of 101436 compute units",
+      "Program return: TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb qgAAAAAAAAA=",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb success",
+      "Program 11111111111111111111111111111111 invoke [2]",
+      "Program 11111111111111111111111111111111 success",
+      "Program log: Initialize the associated token account",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb invoke [2]",
+      "Program log: Instruction: InitializeImmutableOwner",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb consumed 736 of 95091 compute units",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb success",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb invoke [2]",
+      "Program log: Instruction: InitializeAccount3",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb consumed 2153 of 92020 compute units",
+      "Program TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb success",
+      "Program ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL consumed 20116 of 109700 compute units",
+      "Program ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL success",
+      "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P invoke [1]",
+      "Program log: Instruction: BuyExactSolIn",
+      "Program pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ invoke [2]",
+      "Program log: Instruction: GetFeesWithQuoteMint",
+      "Program pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ consumed 3360 of 57342 compute units",
+      "Program return: pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ AAAAAAAAAABfAAAAAAAAAB4AAAAAAAAA",
+      "Program pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ success",
+      "Program log: AnchorError thrown in programs/pump/src/buy.rs:143. Error Code: BuySlippageBelowMinTokensOut. Error Number: 6042. Error Message: Slippage: Would buy less tokens than expected min_tokens_out.",
+      "Program log: Left: 31427170017607",
+      "Program log: Right: 31577636356133",
+      "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P consumed 41533 of 89584 compute units",
+      "Program return: 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P AAAAAAAAAABfAAAAAAAAAB4AAAAAAAAA",
+      "Program 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P failed: custom program error: 0x179a"
+    ],
+    "postBalances": [
+      46131303336,
+      0,
+      51949708,
+      31031007,
+      2150634123,
+      157009976,
+      1513840,
+      12898148327,
+      1,
+      8682612471,
+      1,
+      70128638,
+      6046721,
+      4089837830,
+      37290293,
+      0,
+      3388612899,
+      2682240,
+      168261611,
+      17016138
+    ],
+    "postTokenBalances": [
+      {
+        "accountIndex": 6,
+        "mint": "BYWuS1edHk4BnvbF8dZRmxAHeqAfEB7kkSuRzUADpump",
+        "owner": "9YarYSW8xERdHKokMhZEMHL9BuFboZcfa7uL5ecPAHN6",
+        "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        "uiTokenAmount": {
+          "amount": "1067591356574325",
+          "decimals": 6,
+          "uiAmount": 1067591356.574325,
+          "uiAmountString": "1067591356.574325"
+        }
+      }
+    ],
+    "preBalances": [
+      46131473336,
+      0,
+      51949708,
+      31031007,
+      2150634123,
+      157009976,
+      1513840,
+      12898148327,
+      1,
+      8682612471,
+      1,
+      70128638,
+      6046721,
+      4089837830,
+      37290293,
+      0,
+      3388612899,
+      2682240,
+      168261611,
+      17016138
+    ],
+    "preTokenBalances": [
+      {
+        "accountIndex": 6,
+        "mint": "BYWuS1edHk4BnvbF8dZRmxAHeqAfEB7kkSuRzUADpump",
+        "owner": "9YarYSW8xERdHKokMhZEMHL9BuFboZcfa7uL5ecPAHN6",
+        "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        "uiTokenAmount": {
+          "amount": "1067591356574325",
+          "decimals": 6,
+          "uiAmount": 1067591356.574325,
+          "uiAmountString": "1067591356.574325"
+        }
+      }
+    ],
+    "returnData": {
+      "data": [
+        "AAAAAAAAAABfAAAAAAAAAB4AAAAAAAAA",
+        "base64"
+      ],
+      "programId": "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
+    },
+    "rewards": [],
+    "status": {
+      "Err": {
+        "InstructionError": [
+          3,
+          {
+            "Custom": 6042
+          }
+        ]
+      }
+    }
+  },
+  "slot": 447444391,
+  "transaction": [
+    "ATC1hDuwX5n64ySzmGgTONcQkQGoZnUfg8k7tmqTd0u8IUzG0O4s3ewZm+uzmwb8Uf8G2OpFG5QtF1Gyzq7SJQABAAwUndYegbKsGMvP6zL/pFt77JE4gmyZMR3Sr/c73+WaJ7YN6kDyD+iVRLL+bxlFEj/F5Z08OQ/bIwOz6EllT+1s3hWcTWVYgM35eoF8qJ1TrMvUrBqHIUXAbH5svtCQapLMfvTHjyiCaInHBnoqWlvp1G+63a0oXo16FdlBxjn8Au+HcBV+6+tnimVduZs39rEybHZX25DPuKh6vvjHtvLIaaFDAQCfh3DHaDXZe4Tu2llLpsx1spFYBwtsBMcdbzJxvzjJ2HHp67p+np6GUiUsr497vSzUiTZbx4K13RTCkV7okxQfsY6fFXTYEOF44Z4wYE4xdaouSjLfyGAHJ9EHCQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVbg9pNmWs9E2xVovxdbqlGJy5f10v87ZV0rtv1tGLADBkZv5SEXMv/srbpyw5vnvIzlu8X3EmssQ5s6QAAAAAbd9uHudY/eGEJdvORszdq2GvxNg7kNJ/69+SjYoYv8DDX/qQVajlaNqPe8B1YVJ0zxySykH0AAnFFqpBTCfHA6hl5p7g9UgMq89mNX5NwvGNWNRcHqdIn7NyPZeTxypm+atKTxlY3AqclMP7csB5lYQ+2kheOiTxDGk5n4GZQPimq3YvKWudNdtHqlhUasUfJdUQ15VnAVffJ41uoYRAuMlyWPTiSJ8bs9ECkUjg2DC1oTmdr/EIQEjnvY2+n4WZynr9gMUvJgklJWUZj8p9YXYhquLVfGfe3iLScBFq1vrPE26wH8HE6IPSPItYRKtZo39mrdV8XprDtT4FnTXGT6CRGlSGNBLWMfTgeHAylsA18NEzOg2ciDjXO3EP5uLX9BX7il6S3z46IxE2C0j1fRV5BaH/YGEnjLK6FNeo/vBAoABQKwrQEACgAJA2DjFgAAAAAAEAYAAQARCAsBAQkSDQcRAwYBAAgLAhIJEwUODA8EGTj8dAie381fM1KUAAAAAAAlQMw9uBwAAAE=",
+    "base64"
+  ],
+  "transactionIndex": 728,
+  "version": "legacy"
+}

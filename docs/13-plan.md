@@ -140,6 +140,9 @@ and AMM v4; `token_safety` module; fixture corpus.
 9. Token-2022 fee mints quote net of fee ✅; hook/non-transferable/pausable
    mints are blocked.
 
+**Status**: see [phases/02-protocol-adapters.md](phases/02-protocol-adapters.md) §4 —
+criterion 8 not met (Phase 2 was non-executing by operator decision).
+
 ---
 
 ## Phase 3 — Transaction pipeline

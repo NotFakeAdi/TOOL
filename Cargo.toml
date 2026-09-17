@@ -26,21 +26,44 @@ tool-strategy = { path = "crates/strategy" }
 tool-risk = { path = "crates/risk" }
 tool-signer = { path = "crates/signer" }
 tool-testkit = { path = "crates/testkit" }
+tool-storage-guard = { path = "crates/storage-guard" }
+tool-chain-tx = { path = "crates/chain-tx" }
+tool-adapters = { path = "crates/adapters" }
+tool-token-safety = { path = "crates/token-safety" }
+tool-adapter-conformance = { path = "crates/adapter-conformance" }
 
 # external
 arc-swap = "1"
+base64 = "0.22"
 blake3 = "1"
 bs58 = "0.5"
+curve25519-dalek = { version = "4", default-features = false }
 futures = "0.3"
 hdrhistogram = "7"
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
 tokio-stream = "0.1"
 toml = "0.9"
 tonic = "0.14"
+ureq = { version = "3", features = ["json"] }
+
+# Solana runtime and SDK crates: test-only, used by the execution
+# conformance crate to run dumped programs. Versions follow litesvm 0.16's
+# own dependency ranges so one copy of each crate is built.
+litesvm = "0.16"
+solana-account = "4.3"
+solana-address = "2.6"
+solana-instruction = "3.4"
+solana-message = "4.2"
+solana-signature = "3.4"
+solana-clock = "3.1"
+solana-transaction-error = "3.3"
+solana-rent = "4.3"
+solana-transaction = "4.1"
 yellowstone-grpc-client = "13.5"
 yellowstone-grpc-proto = { version = "12.7", features = ["tonic"] }
 

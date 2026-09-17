@@ -190,3 +190,54 @@ Deferrals approved by the operator on 2026-09-12: TypeScript tooling waits
 until the API/dashboard exists (no empty toolchain), `DataSource::next`
 becomes async in Phase 1 as an ingest-internal change, and the paid
 Yellowstone provider stays deferred while the interface is built in full.
+
+---
+
+## 5. Fixtures, program dumps and storage (Phase 2)
+
+### 5.1 Recording
+
+Fixtures come from the **free public RPC** (`https://api.mainnet-beta.solana.com`),
+approved for fixture recording only — it is not an ingest path and none of its
+timings are latency evidence. The recorder paces requests at 250 ms and
+retries rate-limit responses.
+
+```bash
+cargo build -p tool-fixture-recorder
+R=$CARGO_TARGET_DIR/debug/fixture-recorder
+$R sample       fixtures/mainnet/pump/sample 6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P 200
+$R successful   <out-dir> <program> <count>          # RPC err == null
+$R invoking     <out-dir> <program> <count>          # succeeded and invoked the program
+$R failing      <out-dir> <program> <count>          # failed and invoked the program
+$R failing-code <out-dir> <program> <count> 6001,6002 # failed with one of these custom codes
+$R accounts     <out-file> <address>...              # one getMultipleAccounts, one slot
+$R program      fixtures/programs <name> <program-id> # loader-v3 program data, ELF-trimmed
+```
+
+Each corpus directory holds `manifest.json` (endpoint, methods and
+parameters, selection rule, scanned and dropped counts, slot range, and a
+blake3 per file). Tests refuse unlisted or modified files, and
+`.gitattributes` keeps fixtures byte-exact in git (ADR-031).
+
+Program dumps strip the 45-byte loader-v3 header and trim the program data to
+the end of the ELF section-header table: the remaining bytes of the program
+data account are zero padding (the five dumps total 4 529 848 bytes, from 24 120 582 bytes of program data).
+No Solana CLI is involved.
+
+### 5.2 Storage monitoring
+
+```bash
+cargo run -p xtask -- storage
+```
+
+reports free space on the Windows host drive (`/mnt/c`, the real ceiling —
+§2.1), the size of the build directory and of `fixtures/`, and **fails below
+8 GiB free** (warns below 15 GiB). The recorder checks the same floor before
+every write and caps one run at 64 MiB. Phase 2 measurements are in the phase
+report §7.
+
+### 5.3 Execution tests
+
+`cargo test -p tool-adapter-conformance` runs adapter-built swaps in LiteSVM
+against `fixtures/programs/*.so` and recorded account snapshots — no
+validator, no network, no keys (ADR-030).
