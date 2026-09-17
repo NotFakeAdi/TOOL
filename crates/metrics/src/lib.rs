@@ -23,17 +23,38 @@ pub enum Stage {
     Dispatch,
     /// Applying an account update to chain state.
     StateApply,
+    /// Strategy callbacks for one event.
+    Strategy,
+    /// Opportunity engine and risk for one batch.
+    Opportunity,
+    /// Intent to message draft.
+    Build,
+    /// Signer revalidation and signing.
+    Sign,
+    /// Durable journal append.
+    Journal,
+    /// Transport submission.
+    Submit,
+    /// Submission to terminal outcome.
+    Confirm,
 }
 
 impl Stage {
     /// Every stage, for reporting.
     #[must_use]
-    pub const fn all() -> [Self; 4] {
+    pub const fn all() -> [Self; 11] {
         [
             Self::Decode,
             Self::Normalize,
             Self::Dispatch,
             Self::StateApply,
+            Self::Strategy,
+            Self::Opportunity,
+            Self::Build,
+            Self::Sign,
+            Self::Journal,
+            Self::Submit,
+            Self::Confirm,
         ]
     }
 
@@ -45,6 +66,13 @@ impl Stage {
             Self::Normalize => "normalize",
             Self::Dispatch => "dispatch",
             Self::StateApply => "state_apply",
+            Self::Strategy => "strategy",
+            Self::Opportunity => "opportunity",
+            Self::Build => "build",
+            Self::Sign => "sign",
+            Self::Journal => "journal",
+            Self::Submit => "submit",
+            Self::Confirm => "confirm",
         }
     }
 }
@@ -69,12 +97,36 @@ pub enum Counter {
     StaleAccountUpdates,
     /// Events delivered to consumers.
     EventsDelivered,
+    /// Intents strategies emitted.
+    IntentsEmitted,
+    /// Intents rejected before execution.
+    IntentsRejected,
+    /// Attempts landed and succeeded.
+    AttemptsLanded,
+    /// Attempts landed and failed.
+    AttemptsFailed,
+    /// Attempts expired.
+    AttemptsExpired,
+    /// Paper fills.
+    PaperFills,
+    /// Simulations run.
+    Simulations,
+    /// RPC and block-engine errors.
+    TransportErrors,
+    /// Transactions an adapter could not decode.
+    DecodeFailures,
+    /// Wallets halted for ledger drift.
+    DriftHalts,
+    /// Strategy outputs dropped for breaking their role.
+    RoleViolations,
+    /// Fees and tips paid, lamports.
+    SpendLamports,
 }
 
 impl Counter {
     /// Every counter, for reporting.
     #[must_use]
-    pub const fn all() -> [Self; 7] {
+    pub const fn all() -> [Self; 19] {
         [
             Self::MarketShed,
             Self::OwnWalletDropped,
@@ -83,6 +135,18 @@ impl Counter {
             Self::UpgradedEvents,
             Self::StaleAccountUpdates,
             Self::EventsDelivered,
+            Self::IntentsEmitted,
+            Self::IntentsRejected,
+            Self::AttemptsLanded,
+            Self::AttemptsFailed,
+            Self::AttemptsExpired,
+            Self::PaperFills,
+            Self::Simulations,
+            Self::TransportErrors,
+            Self::DecodeFailures,
+            Self::DriftHalts,
+            Self::RoleViolations,
+            Self::SpendLamports,
         ]
     }
 
@@ -97,6 +161,18 @@ impl Counter {
             Self::UpgradedEvents => "upgraded_events",
             Self::StaleAccountUpdates => "stale_account_updates",
             Self::EventsDelivered => "events_delivered",
+            Self::IntentsEmitted => "intents_emitted",
+            Self::IntentsRejected => "intents_rejected",
+            Self::AttemptsLanded => "attempts_landed",
+            Self::AttemptsFailed => "attempts_failed",
+            Self::AttemptsExpired => "attempts_expired",
+            Self::PaperFills => "paper_fills",
+            Self::Simulations => "simulations",
+            Self::TransportErrors => "transport_errors",
+            Self::DecodeFailures => "decode_failures",
+            Self::DriftHalts => "drift_halts",
+            Self::RoleViolations => "role_violations",
+            Self::SpendLamports => "spend_lamports",
         }
     }
 }
@@ -128,6 +204,7 @@ pub struct StageSnapshot {
 pub struct Metrics {
     latencies: BTreeMap<Stage, Mutex<Histogram<u64>>>,
     counters: BTreeMap<Counter, Mutex<u64>>,
+    gauges: Mutex<BTreeMap<String, i128>>,
 }
 
 impl Metrics {
@@ -151,6 +228,7 @@ impl Metrics {
         Self {
             latencies,
             counters,
+            gauges: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -178,6 +256,21 @@ impl Metrics {
             && let Ok(mut guard) = cell.lock()
         {
             *guard = guard.saturating_add(amount);
+        }
+    }
+
+    /// Set a gauge (`name` may carry Prometheus labels, e.g.
+    /// `tool_wallet_balance_lamports{wallet="1"}`).
+    pub fn gauge(&self, name: &str, value: i128) {
+        if let Ok(mut g) = self.gauges.lock() {
+            g.insert(name.to_owned(), value);
+        }
+    }
+
+    /// Remove a gauge (the thing it measured is gone or unknown).
+    pub fn clear_gauge(&self, name: &str) {
+        if let Ok(mut g) = self.gauges.lock() {
+            g.remove(name);
         }
     }
 
@@ -256,6 +349,14 @@ impl Metrics {
                 counter.name(),
                 self.counter(counter)
             ));
+        }
+        if let Ok(g) = self.gauges.lock() {
+            for (name, value) in g.iter() {
+                out.push_str(&format!(
+                    "{name} {value}
+"
+                ));
+            }
         }
         out
     }

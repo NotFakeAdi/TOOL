@@ -103,6 +103,9 @@ pub fn terminal(outcome: &TerminalRecord) -> Vec<u8> {
         TerminalRecord::Rejected(reason) => json!({"outcome": "rejected", "reason": reason}),
         TerminalRecord::AbandonedBeforeSigning => json!({"outcome": "abandoned_before_signing"}),
         TerminalRecord::PaperComplete => json!({"outcome": "paper_complete"}),
+        TerminalRecord::Simulated { ok, detail } => {
+            json!({"outcome": "simulated", "ok": ok, "detail": detail})
+        }
     };
     value.to_string().into_bytes()
 }
@@ -118,6 +121,13 @@ pub enum TerminalRecord {
     AbandonedBeforeSigning,
     /// Paper mode: stopped before submission by design.
     PaperComplete,
+    /// Simulate mode: simulated against the cluster, never signed.
+    Simulated {
+        /// Whether the simulation succeeded.
+        ok: bool,
+        /// Failure or consumption summary.
+        detail: String,
+    },
 }
 
 /// The result of recovery.

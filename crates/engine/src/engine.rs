@@ -1,0 +1,1784 @@
+//! The pipeline.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::json;
+use tool_alerts::{Alerts, Health, JsonLines, Thresholds};
+use tool_chain_state::AccountRecord;
+use tool_chain_tx::ChainTransaction;
+use tool_exec_analytics::{Analytics, AttemptRecord, Outcome as AOutcome};
+use tool_execution::lifecycle::{ChainView, Outcome, Router, SignedMember, Step, TrackedAttempt};
+use tool_execution::records::{self, TerminalRecord};
+use tool_execution::{RouteId, SubmissionPolicy};
+use tool_fees::FeePolicy;
+use tool_journal::{FileJournal, JournalRecord, RecordKind, Syncer};
+use tool_ledger::{Holdings, wallet_effects};
+use tool_market::state::MarketState;
+use tool_metrics::{Counter, Metrics, Stage};
+use tool_opportunity::{Approved, Candidate, OpportunityEngine, RiskInputs};
+use tool_risk::{
+    Direction, KillState, LimitEngine, RiskEngine, RiskLimits, RiskRequest, Settlement,
+};
+use tool_rpc::RpcError;
+use tool_rpc::solana::Simulation;
+use tool_signer::{ApprovedPlan, JournalCheck, LocalSigner, SignRequest};
+use tool_strategy::common::SLOTS_PER_DAY;
+use tool_strategy::{MarketView, Signal, Strategy, StrategyOutput, StrategySpec};
+use tool_txfmt::TransactionFormat;
+use tool_types::{
+    Amount, Certainty, Fill, IntentId, Lamports, MarketEvent, Mode, Pubkey, Side, Signature, Slot,
+    StrategyId, SwapIntent, Tristate, WalletId,
+};
+
+use crate::book::{Book, BookKind, Positions};
+use crate::builder::{self, BuildFailure, FeeInputs, SPL_TOKEN_ACCOUNT_RENT};
+use crate::control::{AuditEntry, Command, CommandError, KillScope};
+use crate::gate::LiveGate;
+use crate::status::{AttemptView, EngineStatus, LogEntry, StrategyView, WalletView};
+use crate::wallets::{WalletSpec, Wallets};
+
+/// Everything the engine needs from the cluster for execution.
+pub trait Cluster {
+    /// Latest blockhash and its last valid block height.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    fn latest_blockhash(&self) -> Result<([u8; 32], u64), RpcError>;
+    /// Current block height (confirmed).
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    fn block_height(&self) -> Result<u64, RpcError>;
+    /// Simulate unsigned bytes.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    fn simulate(&self, bytes: &[u8]) -> Result<Simulation, RpcError>;
+    /// A landed transaction.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    fn transaction(&self, signature: &Signature) -> Result<Option<ChainTransaction>, RpcError>;
+    /// A wallet's holdings: native SOL and token balances by mint.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    fn holdings(&self, wallet: &Pubkey) -> Result<Holdings, RpcError>;
+    /// Confirmation reads.
+    fn chain(&self) -> &dyn ChainView;
+    /// Submission.
+    fn router(&self) -> &dyn Router;
+}
+
+/// A strategy and its configured mode (the ceiling for operator changes).
+pub struct StrategySlot {
+    /// The strategy.
+    pub strategy: Box<dyn Strategy + Send>,
+    /// Configured mode.
+    pub configured: Mode,
+}
+
+/// Engine configuration.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// Engine id (lease owner, audit).
+    pub engine_id: String,
+    /// Attempts per intent (1 = never re-plan after expiry).
+    pub max_attempts: u32,
+    /// Queue entries older than this are released unexecuted.
+    pub queue_ttl_slots: u64,
+    /// Reservations older than this are reported stuck.
+    pub stuck_slots: u64,
+    /// Fee inputs.
+    pub fee: FeeInputs,
+    /// Published tip accounts (ledger attribution; bundles).
+    pub tip_accounts: Vec<Pubkey>,
+    /// Paper wallets start with this many lamports.
+    pub paper_balance: u64,
+    /// Slots between reconciliation reads per live wallet.
+    pub reconcile_every_slots: u64,
+    /// Rate limit on signatures per wallet window, enforced by the signer.
+    pub alert_thresholds: Thresholds,
+    /// Where alert transitions are appended (JSON lines).
+    pub alert_log: Option<std::path::PathBuf>,
+    /// Where commands are audited (JSON lines).
+    pub audit_log: Option<std::path::PathBuf>,
+}
+
+/// One unit of wallet work: the legs of one attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Work {
+    /// Legs, in order (one unless an atomic group).
+    pub legs: Vec<Approved>,
+    /// Mode it executes in.
+    pub mode: Mode,
+    /// Attempt number.
+    pub attempt: u32,
+}
+
+struct Tracked {
+    attempt: TrackedAttempt,
+    work: Work,
+    wallet: WalletId,
+    submitted_slot: Slot,
+    started: Instant,
+    tip: u64,
+    awaiting_tx_rounds: u32,
+    outcome: Option<Outcome>,
+}
+
+struct JournalView<'a, S: Syncer>(&'a FileJournal<S>);
+
+impl<S: Syncer> JournalCheck for JournalView<'_, S> {
+    fn is_journaled(&self, intent: &IntentId, attempt: u32) -> bool {
+        self.0.progress(intent, attempt).planned
+    }
+}
+
+/// Parts the engine is assembled from.
+pub struct EngineParts<S: Syncer> {
+    /// Configuration.
+    pub config: EngineConfig,
+    /// Market state.
+    pub state: MarketState,
+    /// Strategies.
+    pub strategies: Vec<StrategySlot>,
+    /// Risk limits.
+    pub limits: RiskLimits,
+    /// Strategy priorities for ranking.
+    pub priorities: BTreeMap<StrategyId, u32>,
+    /// Wallets this engine owns (leases already taken).
+    pub wallets: Vec<WalletSpec>,
+    /// The journal.
+    pub journal: FileJournal<S>,
+    /// The signer; `None` for engines that never go live.
+    pub signer: Option<LocalSigner>,
+    /// Message format.
+    pub format: Box<dyn TransactionFormat + Send>,
+    /// Fee policy.
+    pub fees: Box<dyn FeePolicy + Send>,
+    /// Rebroadcast policy.
+    pub submission: Box<dyn SubmissionPolicy + Send>,
+    /// Live gate.
+    pub gate: LiveGate,
+    /// Metrics.
+    pub metrics: Arc<Metrics>,
+}
+
+/// The engine.
+pub struct Engine<S: Syncer> {
+    config: EngineConfig,
+    /// Market state.
+    pub state: MarketState,
+    strategies: Vec<StrategySlot>,
+    modes: BTreeMap<StrategyId, Mode>,
+    specs: Vec<StrategySpec>,
+    risk: LimitEngine,
+    opportunity: OpportunityEngine,
+    wallets: Wallets<Work>,
+    addresses: BTreeMap<WalletId, Pubkey>,
+    journal: FileJournal<S>,
+    signer: Option<LocalSigner>,
+    format: Box<dyn TransactionFormat + Send>,
+    fees: Box<dyn FeePolicy + Send>,
+    submission: Box<dyn SubmissionPolicy + Send>,
+    gate: LiveGate,
+    metrics: Arc<Metrics>,
+    pending: Vec<Candidate>,
+    tracked: BTreeMap<(IntentId, u32), Tracked>,
+    live: Book,
+    paper: Book,
+    analytics: Analytics,
+    alerts: Alerts,
+    alert_sink: JsonLines<Box<dyn std::io::Write + Send>>,
+    log: VecDeque<LogEntry>,
+    audit: VecDeque<AuditEntry>,
+    recent_attempts: VecDeque<AttemptView>,
+    drift_seen: BTreeMap<WalletId, u32>,
+    last_reconcile: BTreeMap<WalletId, Slot>,
+    transport_errors: VecDeque<Slot>,
+    journal_ok: bool,
+    disk_used_bps: Option<u16>,
+    /// Next attempt number for intents re-planned after expiry.
+    next_attempt: BTreeMap<IntentId, u32>,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn positions<'a>(
+    live: &'a Book,
+    paper: &'a Book,
+    state: &'a MarketState,
+    wallets: &'a BTreeMap<WalletId, Pubkey>,
+) -> (Positions<'a>, Positions<'a>) {
+    (
+        Positions {
+            book: live,
+            state,
+            wallets,
+        },
+        Positions {
+            book: paper,
+            state,
+            wallets,
+        },
+    )
+}
+
+fn elapsed(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+struct Inputs<'a> {
+    state: &'a MarketState,
+    live: &'a Book,
+    paper: &'a Book,
+    config: &'a EngineConfig,
+}
+
+impl RiskInputs for Inputs<'_> {
+    fn request(&self, i: &SwapIntent, mode: Mode) -> Result<RiskRequest, String> {
+        let book = if mode == Mode::Paper {
+            self.paper
+        } else {
+            self.live
+        };
+        let balance = book
+            .holdings(i.wallet)
+            .map(|h| u64::try_from(h.sol.max(0)).unwrap_or(u64::MAX))
+            .ok_or_else(|| format!("wallet {} balance unknown", i.wallet.0))?;
+        let (_, facts) = self
+            .state
+            .resolve(&i.pool)
+            .map_err(|e| format!("pool unresolved: {e}"))?;
+        let worst = match i.side {
+            Side::Buy => i.size.raw(),
+            Side::Sell => match i.guard {
+                tool_types::Guard::MinOut(a) | tool_types::Guard::MaxIn(a) => a.raw(),
+            },
+        };
+        let _ = self.config;
+        Ok(RiskRequest {
+            intent_id: i.intent_id,
+            strategy: i.strategy.clone(),
+            mode,
+            wallet: i.wallet,
+            mint: i.base_mint,
+            direction: match i.side {
+                Side::Buy => Direction::Entry,
+                Side::Sell => Direction::Exit,
+            },
+            worst_case: Lamports::new(worst),
+            max_fee: i.fee_cap,
+            tip: i.tip_cap,
+            transfer_fees: Lamports::ZERO,
+            safety_blocked: i.side == Side::Buy && facts.sellable != Tristate::Yes,
+            wallet_balance: Lamports::new(balance),
+            slot: self.state.slot(),
+            day: u32::try_from(self.state.slot().0 / SLOTS_PER_DAY).unwrap_or(u32::MAX),
+        })
+    }
+}
+
+impl<S: Syncer> Engine<S> {
+    /// Assemble an engine.
+    pub fn new(parts: EngineParts<S>) -> Self {
+        let specs: Vec<StrategySpec> = parts.strategies.iter().map(|s| s.strategy.spec()).collect();
+        let modes = specs
+            .iter()
+            .zip(&parts.strategies)
+            .map(|(spec, slot)| (spec.id.clone(), slot.configured))
+            .collect();
+        let addresses = parts.wallets.iter().map(|w| (w.id, w.pubkey)).collect();
+        let mut paper = Book::new(BookKind::Paper);
+        for w in &parts.wallets {
+            paper.open_wallet(
+                w.id,
+                Holdings {
+                    sol: i128::from(parts.config.paper_balance),
+                    tokens: BTreeMap::new(),
+                },
+            );
+        }
+        let sink: Box<dyn std::io::Write + Send> = match &parts.config.alert_log {
+            Some(path) => match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                Ok(f) => Box::new(f),
+                Err(_) => Box::new(std::io::sink()),
+            },
+            None => Box::new(std::io::sink()),
+        };
+        Self {
+            alerts: Alerts::new(parts.config.alert_thresholds),
+            alert_sink: JsonLines::new(sink),
+            opportunity: OpportunityEngine::new(parts.priorities),
+            risk: LimitEngine::new(parts.limits),
+            wallets: Wallets::new(parts.wallets, 3),
+            addresses,
+            config: parts.config,
+            state: parts.state,
+            strategies: parts.strategies,
+            modes,
+            specs,
+            journal: parts.journal,
+            signer: parts.signer,
+            format: parts.format,
+            fees: parts.fees,
+            submission: parts.submission,
+            gate: parts.gate,
+            metrics: parts.metrics,
+            pending: Vec::new(),
+            tracked: BTreeMap::new(),
+            live: Book::new(BookKind::Live),
+            paper,
+            analytics: Analytics::default(),
+            log: VecDeque::new(),
+            audit: VecDeque::new(),
+            recent_attempts: VecDeque::new(),
+            drift_seen: BTreeMap::new(),
+            last_reconcile: BTreeMap::new(),
+            transport_errors: VecDeque::new(),
+            journal_ok: true,
+            disk_used_bps: None,
+            next_attempt: BTreeMap::new(),
+        }
+    }
+
+    fn note(&mut self, level: &'static str, message: String) {
+        if self.log.len() == 2_000 {
+            self.log.pop_front();
+        }
+        self.log.push_back(LogEntry {
+            slot: self.state.slot().0,
+            level,
+            message,
+        });
+    }
+
+    /// Open a live wallet's book from chain holdings.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    pub fn open_live_wallet(
+        &mut self,
+        wallet: WalletId,
+        cluster: &dyn Cluster,
+    ) -> Result<(), RpcError> {
+        let address = self.addresses.get(&wallet).copied().unwrap_or_default();
+        let holdings = cluster.holdings(&address)?;
+        self.live.open_wallet(wallet, holdings);
+        Ok(())
+    }
+
+    /// Record the data volume's usage for health.
+    pub const fn set_disk_used_bps(&mut self, bps: Option<u16>) {
+        self.disk_used_bps = bps;
+    }
+
+    /// Effective mode of a strategy.
+    #[must_use]
+    pub fn mode(&self, strategy: &StrategyId) -> Mode {
+        self.modes.get(strategy).copied().unwrap_or(Mode::Off)
+    }
+
+    // ---------------------------------------------------------------- ingest
+
+    /// An account update.
+    pub fn on_account(&mut self, record: AccountRecord) {
+        let start = Instant::now();
+        if !self.state.apply_account(record) {
+            self.metrics.incr(Counter::StaleAccountUpdates);
+        }
+        self.metrics.record(Stage::StateApply, elapsed(start));
+    }
+
+    /// A cluster slot notification.
+    pub fn on_slot(&mut self, slot: Slot) {
+        self.state.observe_cluster_slot(slot);
+    }
+
+    /// A transaction: decoded, fed to intelligence, dispatched to strategies.
+    pub fn on_transaction(
+        &mut self,
+        tx: &ChainTransaction,
+        certainty: Certainty,
+        recv_millis: u64,
+    ) {
+        let start = Instant::now();
+        let failures = self.state.stats().failures;
+        let events = self.state.apply_transaction(
+            tx,
+            tool_market::state::provenance(
+                tool_types::SourceId::Yellowstone,
+                certainty,
+                tx.slot,
+                recv_millis,
+            ),
+        );
+        if self.state.stats().failures > failures {
+            self.metrics.incr(Counter::DecodeFailures);
+        }
+        self.metrics.record(Stage::Decode, elapsed(start));
+        for e in events {
+            self.on_market_event(&e);
+        }
+    }
+
+    /// A normalized event.
+    pub fn on_market_event(&mut self, event: &MarketEvent) {
+        let start = Instant::now();
+        let mut signals = Vec::new();
+        let modes: Vec<Mode> = self.specs.iter().map(|s| self.mode(&s.id)).collect();
+        let outputs: Vec<(usize, StrategyOutput)> = {
+            let (live, paper) = positions(&self.live, &self.paper, &self.state, &self.addresses);
+            let (live, paper) = (self.state.view(&live), self.state.view(&paper));
+            self.strategies
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| event.certainty() >= self.specs[*i].min_certainty)
+                .map(|(i, s)| {
+                    let view = if modes[i] == Mode::Paper {
+                        &paper
+                    } else {
+                        &live
+                    };
+                    (i, s.strategy.on_event(event, view))
+                })
+                .collect()
+        };
+        for (i, out) in outputs {
+            signals.extend(self.accept(i, out));
+        }
+        self.route_signals(signals);
+        self.metrics.record(Stage::Strategy, elapsed(start));
+    }
+
+    fn accept(&mut self, index: usize, out: StrategyOutput) -> Vec<Signal> {
+        let mut spec = self.specs[index].clone();
+        spec.mode = self.mode(&spec.id);
+        if let Err(v) = out.validate(&spec) {
+            self.metrics.incr(Counter::RoleViolations);
+            self.note("error", format!("dropped output: {v}"));
+            return Vec::new();
+        }
+        for intent in out.intents {
+            self.metrics.incr(Counter::IntentsEmitted);
+            self.pending.push(Candidate {
+                intent,
+                mode: spec.mode,
+            });
+        }
+        out.signals
+    }
+
+    fn route_signals(&mut self, mut signals: Vec<Signal>) {
+        // Signals reach every other strategy; signals emitted in response are
+        // routed once more, then dropped (no unbounded chains).
+        for _round in 0..2 {
+            if signals.is_empty() {
+                return;
+            }
+            let mut next = Vec::new();
+            for signal in std::mem::take(&mut signals) {
+                let modes: Vec<Mode> = self.specs.iter().map(|s| self.mode(&s.id)).collect();
+                let outputs: Vec<(usize, StrategyOutput)> = {
+                    let (live, paper) =
+                        positions(&self.live, &self.paper, &self.state, &self.addresses);
+                    let (live, paper) = (self.state.view(&live), self.state.view(&paper));
+                    self.strategies
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| self.specs[*i].id != signal.source)
+                        .map(|(i, s)| {
+                            let view = if modes[i] == Mode::Paper {
+                                &paper
+                            } else {
+                                &live
+                            };
+                            (i, s.strategy.on_signal(&signal, view))
+                        })
+                        .collect()
+                };
+                for (i, out) in outputs {
+                    next.extend(self.accept(i, out));
+                }
+            }
+            signals = next;
+        }
+    }
+
+    // ------------------------------------------------------------------ tick
+
+    /// One slot boundary: strategy ticks, opportunity and risk, execution,
+    /// confirmation, reconciliation and alerts.
+    pub fn tick(&mut self, slot: Slot, cluster: Option<&dyn Cluster>) {
+        let start = Instant::now();
+        let mut signals = Vec::new();
+        let modes: Vec<Mode> = self.specs.iter().map(|s| self.mode(&s.id)).collect();
+        let outputs: Vec<(usize, StrategyOutput)> = {
+            let (live, paper) = positions(&self.live, &self.paper, &self.state, &self.addresses);
+            let (live, paper) = (self.state.view(&live), self.state.view(&paper));
+            self.strategies
+                .iter_mut()
+                .enumerate()
+                .map(|(i, s)| {
+                    let view = if modes[i] == Mode::Paper {
+                        &paper
+                    } else {
+                        &live
+                    };
+                    (i, s.strategy.on_tick(slot, view))
+                })
+                .collect()
+        };
+        for (i, out) in outputs {
+            signals.extend(self.accept(i, out));
+        }
+        self.route_signals(signals);
+        self.metrics.record(Stage::Strategy, elapsed(start));
+
+        self.approve(slot);
+        self.execute_ready(slot, cluster);
+        if let Some(c) = cluster {
+            self.track(slot, c);
+            self.reconcile(slot, c);
+        }
+        self.health(slot);
+    }
+
+    fn approve(&mut self, slot: Slot) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let start = Instant::now();
+        let candidates = std::mem::take(&mut self.pending);
+        let batch = {
+            let inputs = Inputs {
+                state: &self.state,
+                live: &self.live,
+                paper: &self.paper,
+                config: &self.config,
+            };
+            self.opportunity
+                .process(candidates.clone(), &inputs, &mut self.risk)
+        };
+        self.metrics.record(Stage::Opportunity, elapsed(start));
+        let modes: BTreeMap<IntentId, Mode> = candidates
+            .iter()
+            .map(|c| (c.intent.intent_id, c.mode))
+            .collect();
+        for (id, reason) in batch.rejected {
+            self.metrics.incr(Counter::IntentsRejected);
+            self.reject(&id, &format!("{reason:?}"));
+        }
+        let mut groups: BTreeMap<IntentId, Vec<Approved>> = BTreeMap::new();
+        let mut order = Vec::new();
+        for a in batch.approved {
+            let key = a.intent.group.map_or(a.intent.intent_id, |g| g.group);
+            if !groups.contains_key(&key) {
+                order.push(key);
+            }
+            groups.entry(key).or_default().push(a);
+        }
+        for key in order {
+            let legs = groups.remove(&key).unwrap_or_default();
+            let wallet = legs[0].intent.wallet;
+            let mode = modes
+                .get(&legs[0].intent.intent_id)
+                .copied()
+                .unwrap_or(Mode::Off);
+            let attempt = self
+                .next_attempt
+                .remove(&legs[0].intent.intent_id)
+                .unwrap_or(0);
+            let work = Work {
+                legs,
+                mode,
+                attempt,
+            };
+            if let Err(refusal) = self.wallets.enqueue(wallet, work.clone(), slot) {
+                self.abandon(&work, &format!("wallet refused: {refusal}"));
+            }
+        }
+    }
+
+    fn reject(&mut self, id: &IntentId, reason: &str) {
+        for s in &mut self.strategies {
+            s.strategy.on_rejected(id, reason);
+        }
+        self.note("info", format!("intent {} rejected: {reason}", id.to_hex()));
+    }
+
+    fn release(&mut self, work: &Work, settlement: Settlement) {
+        for leg in &work.legs {
+            self.risk.release(leg.reservation.id, settlement);
+        }
+        self.opportunity
+            .forget(work.legs.iter().map(|l| l.intent.intent_id));
+    }
+
+    fn abandon(&mut self, work: &Work, reason: &str) {
+        self.release(work, Settlement::default());
+        for leg in &work.legs {
+            self.reject(&leg.intent.intent_id, reason);
+        }
+    }
+
+    fn day(&self) -> u32 {
+        u32::try_from(self.state.slot().0 / SLOTS_PER_DAY).unwrap_or(u32::MAX)
+    }
+
+    fn execute_ready(&mut self, slot: Slot, cluster: Option<&dyn Cluster>) {
+        for (wallet, queued) in self.wallets.ready() {
+            let work = queued.work;
+            if slot.0.saturating_sub(queued.approved_slot.0) > self.config.queue_ttl_slots {
+                self.abandon(&work, "queued past its time to live");
+                continue;
+            }
+            let mut mode = work.mode;
+            if let Some(a) = self.wallets.get(wallet) {
+                mode = mode.min(a.spec.max_mode);
+            }
+            match mode {
+                Mode::Off => self.abandon(&work, "mode off"),
+                Mode::Paper => self.paper_fill(wallet, &work, slot),
+                Mode::Simulate | Mode::Live => match cluster {
+                    None => self.abandon(&work, "no cluster connection for simulate/live"),
+                    Some(c) if mode == Mode::Simulate => self.simulate(wallet, &work, slot, c),
+                    Some(c) => self.live(wallet, work, slot, c),
+                },
+            }
+        }
+    }
+
+    fn intent_summary(work: &Work) -> serde_json::Value {
+        json!(
+            work.legs
+                .iter()
+                .map(|l| json!({
+                    "intent": l.intent.intent_id.to_hex(),
+                    "strategy": l.intent.strategy.0,
+                    "wallet": l.intent.wallet.0,
+                    "mint": tool_chain_tx::pubkey_to_base58(&l.intent.base_mint),
+                    "pool": tool_chain_tx::pubkey_to_base58(&l.intent.pool),
+                    "side": format!("{:?}", l.intent.side),
+                    "size": l.intent.size.raw(),
+                    "reservation": l.reservation.id.0,
+                }))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn build(
+        &self,
+        wallet: WalletId,
+        work: &Work,
+        blockhash: [u8; 32],
+    ) -> Result<builder::BuiltTrade, BuildFailure> {
+        let address = self.addresses.get(&wallet).copied().unwrap_or_default();
+        let legs: Vec<&SwapIntent> = work.legs.iter().map(|l| &l.intent).collect();
+        builder::build(
+            &legs,
+            address,
+            &self.state,
+            blockhash,
+            self.format.as_ref(),
+            self.fees.as_ref(),
+            self.config.fee,
+        )
+    }
+
+    fn journal_append(
+        &mut self,
+        id: IntentId,
+        attempt: u32,
+        kind: RecordKind,
+        payload: &[u8],
+    ) -> bool {
+        let start = Instant::now();
+        let ok = self.journal.append(id, attempt, kind, payload).is_ok();
+        self.metrics.record(Stage::Journal, elapsed(start));
+        if !ok {
+            self.journal_ok = false;
+            self.risk.set_global_kill(KillState::Engaged);
+            self.note(
+                "critical",
+                "journal append failed; global kill engaged".into(),
+            );
+        }
+        ok
+    }
+
+    fn paper_fill(&mut self, wallet: WalletId, work: &Work, slot: Slot) {
+        let start = Instant::now();
+        let built = match self.build(wallet, work, [0; 32]) {
+            Ok(b) => b,
+            Err(e) => return self.abandon(work, &format!("build: {e}")),
+        };
+        self.metrics.record(Stage::Build, elapsed(start));
+        let id = work.legs[0].intent.intent_id;
+        let planned = records::planned(
+            RouteId::Rpc,
+            0,
+            &["paper-v1"],
+            json!({"mode": "paper", "legs": Self::intent_summary(work)}),
+        );
+        if !self.journal_append(id, work.attempt, RecordKind::Planned, &planned) {
+            return self.abandon(work, "journal");
+        }
+        let fee = self.format.fee_of(&built.draft).map_or(0, |f| f.get());
+        let rent: u64 = built
+            .creates
+            .iter()
+            .filter(|a| self.state.account(a).is_none())
+            .count() as u64
+            * SPL_TOKEN_ACCOUNT_RENT;
+        self.paper.paper_costs(fee, 0, rent);
+        let mut realized = 0i128;
+        let mut delta = 0i8;
+        for (leg, quote) in work.legs.iter().zip(&built.quotes) {
+            let (units, lamports) = match leg.intent.side {
+                Side::Buy => (
+                    i128::from(quote.amount_out.raw()),
+                    -i128::from(quote.amount_in.raw()),
+                ),
+                Side::Sell => (
+                    -i128::from(quote.amount_in.raw()),
+                    i128::from(quote.amount_out.raw()),
+                ),
+            };
+            let (r, d) = self.paper.record_trade(
+                wallet,
+                leg.intent.base_mint,
+                leg.intent.side,
+                units,
+                lamports,
+                slot,
+            );
+            if let Some(h) = self.paper.holdings_mut(wallet) {
+                h.sol += lamports;
+            }
+            realized += r;
+            delta += d;
+            let fill = Fill {
+                intent_id: leg.intent.intent_id,
+                slot,
+                base_delta: Amount::new(
+                    u64::try_from(units.unsigned_abs()).unwrap_or(u64::MAX),
+                    quote.amount_out.decimals(),
+                ),
+                quote_delta: Amount::new(
+                    u64::try_from(lamports.unsigned_abs()).unwrap_or(u64::MAX),
+                    9,
+                ),
+            };
+            for s in &mut self.strategies {
+                s.strategy.on_fill(&fill);
+            }
+        }
+        self.paper.fills += 1;
+        self.journal_append(
+            id,
+            work.attempt,
+            RecordKind::Terminal,
+            &records::terminal(&TerminalRecord::PaperComplete),
+        );
+        self.release(
+            work,
+            Settlement {
+                spend: Lamports::new(fee),
+                realized_pnl: realized,
+                position_delta: delta,
+                day: self.day(),
+            },
+        );
+        self.metrics.incr(Counter::PaperFills);
+        self.push_attempt(work, "paper", "paper_complete", fee, 0, slot, None);
+    }
+
+    fn simulate(&mut self, wallet: WalletId, work: &Work, slot: Slot, cluster: &dyn Cluster) {
+        let Ok((blockhash, last_valid)) = cluster.latest_blockhash() else {
+            self.transport_errors.push_back(slot);
+            return self.abandon(work, "blockhash unavailable");
+        };
+        let built = match self.build(wallet, work, blockhash) {
+            Ok(b) => b,
+            Err(e) => return self.abandon(work, &format!("build: {e}")),
+        };
+        let id = work.legs[0].intent.intent_id;
+        let planned = records::planned(
+            RouteId::Rpc,
+            last_valid,
+            &["simulate-v1"],
+            json!({"mode": "simulate", "legs": Self::intent_summary(work)}),
+        );
+        if !self.journal_append(id, work.attempt, RecordKind::Planned, &planned) {
+            return self.abandon(work, "journal");
+        }
+        let compiled = match self.format.compile(&built.draft) {
+            Ok(c) => c,
+            Err(e) => {
+                let rec = TerminalRecord::Rejected(format!("compile: {e}"));
+                self.journal_append(
+                    id,
+                    work.attempt,
+                    RecordKind::Terminal,
+                    &records::terminal(&rec),
+                );
+                return self.abandon(work, &format!("compile: {e}"));
+            }
+        };
+        let unsigned =
+            match compiled.with_signatures(&vec![Signature::default(); compiled.signers.len()]) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let rec = TerminalRecord::Rejected(format!("encode: {e}"));
+                    self.journal_append(
+                        id,
+                        work.attempt,
+                        RecordKind::Terminal,
+                        &records::terminal(&rec),
+                    );
+                    return self.abandon(work, &format!("encode: {e}"));
+                }
+            };
+        self.metrics.incr(Counter::Simulations);
+        let (ok, detail) = match cluster.simulate(&unsigned) {
+            Ok(sim) => (
+                sim.failure.is_none(),
+                sim.failure.map_or_else(
+                    || format!("ok; units {:?}", sim.units_consumed),
+                    |f| format!("failed: {f:?}"),
+                ),
+            ),
+            Err(e) => {
+                self.transport_errors.push_back(slot);
+                (false, format!("simulation unavailable: {e}"))
+            }
+        };
+        self.journal_append(
+            id,
+            work.attempt,
+            RecordKind::Terminal,
+            &records::terminal(&TerminalRecord::Simulated {
+                ok,
+                detail: detail.clone(),
+            }),
+        );
+        self.release(work, Settlement::default());
+        for leg in &work.legs {
+            self.reject(&leg.intent.intent_id, &format!("simulated: {detail}"));
+        }
+        self.push_attempt(
+            work,
+            "simulate",
+            if ok {
+                "simulated_ok"
+            } else {
+                "simulated_failed"
+            },
+            0,
+            0,
+            slot,
+            None,
+        );
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the live path reads top to bottom in stage order"
+    )]
+    fn live(&mut self, wallet: WalletId, work: Work, slot: Slot, cluster: &dyn Cluster) {
+        if let Err(refusal) = self.gate.check(now_unix()) {
+            return self.abandon(&work, &format!("live gate: {refusal}"));
+        }
+        if self.signer.is_none() {
+            return self.abandon(&work, "no signer loaded");
+        }
+        if self.live.holdings(wallet).is_none() {
+            return self.abandon(&work, "live wallet book not opened from chain");
+        }
+        let (blockhash, last_valid) = match cluster.latest_blockhash() {
+            Ok(b) => b,
+            Err(e) => {
+                self.transport_errors.push_back(slot);
+                return self.abandon(&work, &format!("blockhash: {e}"));
+            }
+        };
+        let height = cluster.block_height().unwrap_or(0);
+        let start = Instant::now();
+        let built = match self.build(wallet, &work, blockhash) {
+            Ok(b) => b,
+            Err(e) => return self.abandon(&work, &format!("build: {e}")),
+        };
+        self.metrics.record(Stage::Build, elapsed(start));
+        let id = work.legs[0].intent.intent_id;
+        let address = self.addresses.get(&wallet).copied().unwrap_or_default();
+        let max_fee = work
+            .legs
+            .iter()
+            .map(|l| l.intent.fee_cap)
+            .max()
+            .unwrap_or(Lamports::ZERO);
+        let plan = ApprovedPlan {
+            intent_id: id,
+            attempt: work.attempt,
+            allowed_signers: vec![address],
+            program_allowlist: built.programs.clone(),
+            approved: built.approved.clone(),
+            max_fee: max_fee.min(self.risk.limits().max_fee_per_tx),
+            max_tip: Lamports::ZERO,
+            tip_accounts: Vec::new(),
+            max_system_outflow: built.max_system_outflow,
+        };
+        let planned = records::planned(
+            RouteId::Rpc,
+            last_valid,
+            &["tiered-fee-v1", "rpc-v1"],
+            json!({"mode": "live", "legs": Self::intent_summary(&work)}),
+        );
+        if !self.journal_append(id, work.attempt, RecordKind::Planned, &planned) {
+            return self.abandon(&work, "journal");
+        }
+        let start = Instant::now();
+        let signed = {
+            let journal = JournalView(&self.journal);
+            let signer = self.signer.as_mut().expect("checked above");
+            signer.sign(
+                &SignRequest {
+                    plan: &plan,
+                    draft: &built.draft,
+                    format: self.format.as_ref(),
+                    slot,
+                    block_height: height,
+                    last_valid_block_height: last_valid,
+                },
+                &journal,
+            )
+        };
+        self.metrics.record(Stage::Sign, elapsed(start));
+        let signed = match signed {
+            Ok(s) => s,
+            Err(rejection) => {
+                let rec = TerminalRecord::Rejected(format!("signer: {rejection}"));
+                self.journal_append(
+                    id,
+                    work.attempt,
+                    RecordKind::Terminal,
+                    &records::terminal(&rec),
+                );
+                return self.abandon(&work, &format!("signer refused: {rejection}"));
+            }
+        };
+        let members = vec![SignedMember {
+            signature: signed.signature(),
+            bytes: signed.bytes.clone(),
+        }];
+        if !self.journal_append(
+            id,
+            work.attempt,
+            RecordKind::Signed,
+            &records::signed(&members),
+        ) {
+            // Signed bytes not durable: never submit them.
+            return self.abandon(&work, "journal");
+        }
+        let mut attempt = TrackedAttempt {
+            intent_id: id,
+            attempt: work.attempt,
+            members,
+            last_valid_block_height: last_valid,
+            route: RouteId::Rpc,
+            bundle_id: None,
+            sends: 0,
+            send_errors: 0,
+        };
+        let start = Instant::now();
+        let sent = attempt.submit(cluster.router());
+        self.metrics.record(Stage::Submit, elapsed(start));
+        let error = sent.as_ref().err().map(ToString::to_string);
+        if error.is_some() {
+            self.transport_errors.push_back(slot);
+            self.metrics.incr(Counter::TransportErrors);
+        }
+        self.journal_append(
+            id,
+            work.attempt,
+            RecordKind::Submitted,
+            &records::submitted(None, error.as_deref()),
+        );
+        self.wallets.started(wallet, (id, work.attempt));
+        self.note(
+            "info",
+            format!("attempt {} #{} submitted", id.to_hex(), work.attempt),
+        );
+        self.tracked.insert(
+            (id, work.attempt),
+            Tracked {
+                attempt,
+                work,
+                wallet,
+                submitted_slot: slot,
+                started: Instant::now(),
+                tip: 0,
+                awaiting_tx_rounds: 0,
+                outcome: None,
+            },
+        );
+    }
+
+    fn track(&mut self, slot: Slot, cluster: &dyn Cluster) {
+        let keys: Vec<(IntentId, u32)> = self.tracked.keys().copied().collect();
+        for key in keys {
+            let Some(t) = self.tracked.get_mut(&key) else {
+                continue;
+            };
+            // The first send happened this slot; statuses cannot exist yet
+            // and a resend now would only duplicate the request.
+            if t.outcome.is_none() && t.submitted_slot == slot {
+                continue;
+            }
+            if t.outcome.is_none() {
+                match t
+                    .attempt
+                    .step(cluster.chain(), cluster.router(), self.submission.as_ref())
+                {
+                    Step::Terminal(outcome) => {
+                        self.metrics.record(Stage::Confirm, elapsed(t.started));
+                        let payload = records::terminal(&TerminalRecord::Outcome(outcome.clone()));
+                        t.outcome = Some(outcome);
+                        let (id, attempt) = key;
+                        self.journal_append(id, attempt, RecordKind::Terminal, &payload);
+                    }
+                    Step::Continue { reason, .. } => {
+                        if matches!(
+                            reason,
+                            tool_execution::lifecycle::Stalled::ChainUnavailable(_)
+                        ) {
+                            self.transport_errors.push_back(slot);
+                            self.metrics.incr(Counter::TransportErrors);
+                        }
+                        continue;
+                    }
+                }
+            }
+            self.settle(key, slot, cluster);
+        }
+    }
+
+    fn settle(&mut self, key: (IntentId, u32), slot: Slot, cluster: &dyn Cluster) {
+        let Some(t) = self.tracked.get_mut(&key) else {
+            return;
+        };
+        let outcome = t.outcome.clone().expect("settled only once terminal");
+        let (landed_slot, success) = match &outcome {
+            Outcome::LandedOk { slot } => (Some(*slot), true),
+            Outcome::LandedFailed { slot, .. } => (Some(*slot), false),
+            Outcome::Expired => (None, false),
+        };
+        let mut spend = 0u64;
+        let mut realized = 0i128;
+        let mut delta = 0i8;
+        let mut tip_paid = 0u64;
+        if landed_slot.is_some() {
+            let signature = t.attempt.members[0].signature;
+            let tx = match cluster.transaction(&signature) {
+                Ok(Some(tx)) => tx,
+                Ok(None) | Err(_) => {
+                    t.awaiting_tx_rounds += 1;
+                    if t.awaiting_tx_rounds < 30 {
+                        return;
+                    }
+                    let wallet = t.wallet;
+                    self.note(
+                        "critical",
+                        format!(
+                            "landed transaction {} unreadable; wallet isolated",
+                            tool_chain_tx::signature_to_base58(&signature)
+                        ),
+                    );
+                    self.wallets.isolate(
+                        wallet,
+                        "landed transaction could not be read for settlement".into(),
+                    );
+                    self.risk.set_wallet_kill(wallet, KillState::Engaged);
+                    return;
+                }
+            };
+            let t = self.tracked.get(&key).expect("present");
+            let address = self.addresses.get(&t.wallet).copied().unwrap_or_default();
+            match wallet_effects(&tx, &address, &self.config.tip_accounts) {
+                Ok(effects) => {
+                    spend = effects.fee + effects.tips;
+                    tip_paid = effects.tips;
+                    let legs: Vec<(Pubkey, Side, IntentId)> = t
+                        .work
+                        .legs
+                        .iter()
+                        .map(|l| (l.intent.base_mint, l.intent.side, l.intent.intent_id))
+                        .collect();
+                    let wallet = t.wallet;
+                    for (i, (mint, side, intent_id)) in legs.iter().enumerate() {
+                        // Costs and holdings once; trades per leg mint.
+                        let (r, d) = if i == 0 {
+                            self.live.apply_effects(wallet, *mint, *side, &effects)
+                        } else {
+                            let units = effects.tokens.get(mint).copied().unwrap_or(0);
+                            self.live
+                                .record_trade(wallet, *mint, *side, units, 0, effects.slot)
+                        };
+                        realized += r;
+                        delta += d;
+                        let units = effects.tokens.get(mint).copied().unwrap_or(0);
+                        let fill = Fill {
+                            intent_id: *intent_id,
+                            slot: effects.slot,
+                            base_delta: Amount::new(
+                                u64::try_from(units.unsigned_abs()).unwrap_or(u64::MAX),
+                                0,
+                            ),
+                            quote_delta: Amount::new(
+                                u64::try_from(effects.trade_sol_including_wsol().unsigned_abs())
+                                    .unwrap_or(u64::MAX),
+                                9,
+                            ),
+                        };
+                        if success {
+                            for s in &mut self.strategies {
+                                s.strategy.on_fill(&fill);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let wallet = t.wallet;
+                    self.note(
+                        "critical",
+                        format!("ledger could not account for landed tx: {e}"),
+                    );
+                    self.wallets.isolate(wallet, format!("settlement: {e}"));
+                    self.risk.set_wallet_kill(wallet, KillState::Engaged);
+                }
+            }
+        }
+        let t = self.tracked.remove(&key).expect("present");
+        self.metrics.incr(match outcome {
+            Outcome::LandedOk { .. } => Counter::AttemptsLanded,
+            Outcome::LandedFailed { .. } => Counter::AttemptsFailed,
+            Outcome::Expired => Counter::AttemptsExpired,
+        });
+        self.metrics.add(Counter::SpendLamports, spend);
+        self.release(
+            &t.work,
+            Settlement {
+                spend: Lamports::new(spend),
+                realized_pnl: realized,
+                position_delta: delta,
+                day: self.day(),
+            },
+        );
+        self.wallets
+            .finished(t.wallet, success, &format!("{outcome:?}"));
+        if t.work.legs.is_empty() {
+            self.note(
+                "warn",
+                format!("recovered attempt {} terminal: {outcome:?}", key.0.to_hex()),
+            );
+            return;
+        }
+        self.analytics.record(AttemptRecord {
+            strategy: t.work.legs[0].intent.strategy.0.clone(),
+            route: "rpc".into(),
+            policies: vec!["tiered-fee-v1".into(), "rpc-v1".into()],
+            outcome: match outcome {
+                Outcome::LandedOk { .. } => AOutcome::LandedOk,
+                Outcome::LandedFailed { .. } => AOutcome::LandedFailed,
+                Outcome::Expired => AOutcome::Expired,
+            },
+            fee: Lamports::new(spend.saturating_sub(tip_paid)),
+            tip: Lamports::new(tip_paid),
+            tip_offered: Lamports::new(t.tip),
+            submitted: t.submitted_slot,
+            landed: landed_slot,
+            sends: t.attempt.sends,
+        });
+        let label = match &outcome {
+            Outcome::LandedOk { .. } => "landed_ok",
+            Outcome::LandedFailed { .. } => "landed_failed",
+            Outcome::Expired => "expired",
+        };
+        self.push_attempt(
+            &t.work,
+            "live",
+            label,
+            spend.saturating_sub(tip_paid),
+            tip_paid,
+            slot,
+            Some(t.attempt.members[0].signature),
+        );
+        if !success {
+            for leg in &t.work.legs {
+                self.reject(&leg.intent.intent_id, label);
+            }
+        }
+        if matches!(outcome, Outcome::Expired) && t.work.attempt + 1 < self.config.max_attempts {
+            // A new attempt is a new decision: new blockhash, fresh quote,
+            // new reservation through risk.
+            for leg in &t.work.legs {
+                let mut intent = leg.intent.clone();
+                intent.trigger_slot = slot;
+                self.pending.push(Candidate {
+                    intent,
+                    mode: t.work.mode,
+                });
+            }
+            self.opportunity
+                .forget(t.work.legs.iter().map(|l| l.intent.intent_id));
+            self.next_attempt
+                .insert(t.work.legs[0].intent.intent_id, t.work.attempt + 1);
+        }
+    }
+
+    fn reconcile(&mut self, slot: Slot, cluster: &dyn Cluster) {
+        let wallets: Vec<WalletId> = self.addresses.keys().copied().collect();
+        for wallet in wallets {
+            if self.live.holdings(wallet).is_none() {
+                continue;
+            }
+            let busy = self
+                .wallets
+                .get(wallet)
+                .is_some_and(|a| a.inflight.is_some());
+            let due = self
+                .last_reconcile
+                .get(&wallet)
+                .is_none_or(|l| slot.0.saturating_sub(l.0) >= self.config.reconcile_every_slots);
+            if busy || !due {
+                continue;
+            }
+            self.last_reconcile.insert(wallet, slot);
+            let address = self.addresses[&wallet];
+            let Ok(chain) = cluster.holdings(&address) else {
+                self.transport_errors.push_back(slot);
+                continue;
+            };
+            let drift = self.live.drift(wallet, &chain);
+            if let Some(max) = drift
+                .iter()
+                .map(|d| (d.ledger - d.chain).unsigned_abs())
+                .max()
+            {
+                self.metrics.gauge(
+                    &format!("tool_wallet_drift{{wallet=\"{}\"}}", wallet.0),
+                    i128::try_from(max).unwrap_or(i128::MAX),
+                );
+                let seen = self.drift_seen.entry(wallet).or_default();
+                *seen += 1;
+                // Two consecutive reads apart by the reconcile interval: a
+                // single read can predate a landed transaction.
+                if *seen >= 2 {
+                    self.wallets
+                        .isolate(wallet, format!("ledger drift {drift:?}"));
+                    self.risk.set_wallet_kill(wallet, KillState::Engaged);
+                    self.metrics.incr(Counter::DriftHalts);
+                    self.note(
+                        "critical",
+                        format!("wallet {} halted: drift {drift:?}", wallet.0),
+                    );
+                }
+            } else {
+                self.drift_seen.remove(&wallet);
+                self.metrics
+                    .gauge(&format!("tool_wallet_drift{{wallet=\"{}\"}}", wallet.0), 0);
+                self.metrics.gauge(
+                    &format!("tool_wallet_balance_lamports{{wallet=\"{}\"}}", wallet.0),
+                    chain.sol,
+                );
+            }
+        }
+    }
+
+    fn health(&mut self, slot: Slot) {
+        while self
+            .transport_errors
+            .front()
+            .is_some_and(|s| slot.0.saturating_sub(s.0) > 150)
+        {
+            self.transport_errors.pop_front();
+        }
+        let stats = self.state.stats();
+        let land = self
+            .analytics
+            .land(&tool_exec_analytics::Query::default())
+            .ok();
+        let (loss, stop) = (0u64, self.risk.limits().daily_loss_stop.get());
+        let health = Health {
+            slot,
+            stream_lag_slots: self.state.lag(),
+            decode_failure_bps: (stats.transactions > 0).then(|| {
+                u32::try_from(stats.failures * 10_000 / stats.transactions).unwrap_or(u32::MAX)
+            }),
+            drift: self
+                .drift_seen
+                .iter()
+                .filter(|(_, n)| **n >= 2)
+                .map(|(w, n)| (w.0, u128::from(*n)))
+                .collect(),
+            stuck_reservations: u32::try_from(self.risk.stuck(slot, self.config.stuck_slots).len())
+                .unwrap_or(u32::MAX),
+            daily_loss: loss,
+            daily_loss_stop: stop,
+            below_floor: self
+                .addresses
+                .keys()
+                .filter_map(|w| {
+                    let bal = u64::try_from(self.live.holdings(*w)?.sol.max(0)).ok()?;
+                    let floor = self.risk.limits().sol_balance_floor.get();
+                    (bal < floor).then_some((w.0, bal, floor))
+                })
+                .collect(),
+            disk_used_bps: self.disk_used_bps,
+            kill_switch: self.global_kill() == KillState::Engaged,
+            land_rate: land.map(|l| {
+                (
+                    l.land_rate_bps,
+                    u32::try_from(l.attempts).unwrap_or(u32::MAX),
+                )
+            }),
+            transport_errors: u32::try_from(self.transport_errors.len()).unwrap_or(u32::MAX),
+            journal_ok: self.journal_ok,
+        };
+        let changes = self.alerts.evaluate(&health, &mut self.alert_sink);
+        for a in changes {
+            self.note(
+                if a.firing { "alert" } else { "resolved" },
+                format!("{}: {}", a.key, a.summary),
+            );
+        }
+        self.metrics.gauge(
+            "tool_stream_lag_slots",
+            health.stream_lag_slots.map_or(-1, i128::from),
+        );
+        self.metrics
+            .gauge("tool_reservations_open", i128::from(self.risk.open_count()));
+        self.metrics
+            .gauge("tool_kill_switch_engaged", i128::from(health.kill_switch));
+        self.metrics
+            .gauge("tool_journal_ok", i128::from(self.journal_ok));
+        self.metrics.gauge(
+            "tool_alerts_firing",
+            i128::try_from(self.alerts.firing().count()).unwrap_or(0),
+        );
+    }
+
+    fn global_kill(&self) -> KillState {
+        self.risk.global_kill()
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "an attempt view is assembled from its parts in one place"
+    )]
+    fn push_attempt(
+        &mut self,
+        work: &Work,
+        mode: &str,
+        outcome: &str,
+        fee: u64,
+        tip: u64,
+        slot: Slot,
+        signature: Option<Signature>,
+    ) {
+        if self.recent_attempts.len() == 500 {
+            self.recent_attempts.pop_front();
+        }
+        self.recent_attempts.push_back(AttemptView {
+            intent: work.legs[0].intent.intent_id.to_hex(),
+            attempt: work.attempt,
+            strategy: work.legs[0].intent.strategy.0.clone(),
+            wallet: work.legs[0].intent.wallet.0,
+            legs: work.legs.len(),
+            mode: mode.to_owned(),
+            outcome: outcome.to_owned(),
+            fee,
+            tip,
+            slot: slot.0,
+            signature: signature.map(|s| tool_chain_tx::signature_to_base58(&s)),
+        });
+    }
+
+    // --------------------------------------------------------------- restart
+
+    /// Restore from journal records: resume signed attempts with their exact
+    /// bytes, close planned-unsigned ones, and report what was found.
+    ///
+    /// # Errors
+    /// A description of a record the pipeline did not write.
+    pub fn recover(&mut self, found: &[JournalRecord]) -> Result<(usize, usize), String> {
+        let recovered = records::recover(found).map_err(|e| format!("{e:?}"))?;
+        let owners: BTreeMap<(IntentId, u32), WalletId> = found
+            .iter()
+            .filter(|r| r.kind == RecordKind::Planned)
+            .filter_map(|r| {
+                let doc: serde_json::Value = serde_json::from_slice(&r.payload).ok()?;
+                let w = doc["summary"]["legs"][0]["wallet"].as_u64()?;
+                Some(((r.intent_id, r.attempt), WalletId(u32::try_from(w).ok()?)))
+            })
+            .collect();
+        let resumed = recovered.resume.len();
+        let abandoned = recovered.abandon.len();
+        for (id, attempt) in recovered.abandon {
+            self.journal_append(
+                id,
+                attempt,
+                RecordKind::Terminal,
+                &records::terminal(&TerminalRecord::AbandonedBeforeSigning),
+            );
+        }
+        for attempt in recovered.resume {
+            // Tracked without legs: the reservation died with the old
+            // process, so the wallet stays busy (no new trades) until the
+            // attempt is terminal, and settlement still runs from chain truth.
+            let Some(wallet) = owners.get(&(attempt.intent_id, attempt.attempt)).copied() else {
+                return Err(format!(
+                    "attempt {} has no wallet in its plan",
+                    attempt.intent_id.to_hex()
+                ));
+            };
+            self.note(
+                "warn",
+                format!(
+                    "resuming attempt {} #{} after restart",
+                    attempt.intent_id.to_hex(),
+                    attempt.attempt
+                ),
+            );
+            self.wallets
+                .started(wallet, (attempt.intent_id, attempt.attempt));
+            self.tracked.insert(
+                (attempt.intent_id, attempt.attempt),
+                Tracked {
+                    work: Work {
+                        legs: Vec::new(),
+                        mode: Mode::Live,
+                        attempt: attempt.attempt,
+                    },
+                    attempt,
+                    wallet,
+                    submitted_slot: self.state.slot(),
+                    started: Instant::now(),
+                    tip: 0,
+                    awaiting_tx_rounds: 0,
+                    outcome: None,
+                },
+            );
+        }
+        Ok((resumed, abandoned))
+    }
+
+    // --------------------------------------------------------------- control
+
+    /// Apply an operator command. Every command is audited; none can sign or
+    /// submit an arbitrary transaction.
+    ///
+    /// # Errors
+    /// [`CommandError`].
+    pub fn command(&mut self, command: Command, actor: &str) -> Result<String, CommandError> {
+        let result = self.apply(&command);
+        let entry = AuditEntry {
+            unix: now_unix(),
+            actor: actor.to_owned(),
+            command: command.clone(),
+            result: match &result {
+                Ok(s) => format!("ok: {s}"),
+                Err(e) => format!("refused: {e}"),
+            },
+        };
+        if let Some(path) = &self.config.audit_log
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            && let Ok(line) = serde_json::to_string(&entry)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+        if self.audit.len() == 1_000 {
+            self.audit.pop_front();
+        }
+        self.audit.push_back(entry);
+        result
+    }
+
+    fn apply(&mut self, command: &Command) -> Result<String, CommandError> {
+        match command {
+            Command::Pause {} => {
+                if self.global_kill() == KillState::Engaged {
+                    return Err(CommandError::Refused(
+                        "kill switch engaged; pause cannot soften it".into(),
+                    ));
+                }
+                self.risk.set_global_kill(KillState::ExitOnly);
+                Ok("entries paused; exits allowed".into())
+            }
+            Command::Resume {} => match self.global_kill() {
+                KillState::ExitOnly => {
+                    self.risk.set_global_kill(KillState::Armed);
+                    Ok("resumed".into())
+                }
+                KillState::Engaged => Err(CommandError::Refused(
+                    "an engaged kill switch is cleared only by restart with local configuration"
+                        .into(),
+                )),
+                KillState::Armed => Ok("already running".into()),
+            },
+            Command::Kill { scope } => {
+                match scope {
+                    KillScope::Global => {
+                        self.risk.set_global_kill(KillState::Engaged);
+                        if let Some(s) = &mut self.signer {
+                            s.engage_kill_switch();
+                        }
+                    }
+                    KillScope::Strategy { id } => self
+                        .risk
+                        .set_strategy_kill(StrategyId(id.clone()), KillState::Engaged),
+                    KillScope::Wallet { id } => {
+                        self.risk.set_wallet_kill(WalletId(*id), KillState::Engaged);
+                        self.wallets.kill(WalletId(*id));
+                        for q in self.wallets.drain(WalletId(*id)) {
+                            self.abandon(&q.work, "wallet killed");
+                        }
+                    }
+                }
+                Ok(format!("kill engaged: {scope:?}"))
+            }
+            Command::SetMode { strategy, mode } => {
+                let mode = &Mode::from(*mode);
+                let id = StrategyId(strategy.clone());
+                let index = self
+                    .specs
+                    .iter()
+                    .position(|s| s.id == id)
+                    .ok_or_else(|| CommandError::Unknown(strategy.clone()))?;
+                let ceiling = self.strategies[index].configured;
+                if *mode > ceiling {
+                    return Err(CommandError::Refused(format!(
+                        "{mode:?} exceeds the configured {ceiling:?}; raising modes is local configuration"
+                    )));
+                }
+                self.modes.insert(id, *mode);
+                Ok(format!("{strategy} now {mode:?}"))
+            }
+            Command::ReduceLimits {
+                max_notional_per_tx,
+                max_total_exposure,
+                max_fee_per_tx,
+                max_tip_per_tx,
+                daily_loss_stop,
+                max_open_positions,
+            } => {
+                let mut l = *self.risk.limits();
+                let lower =
+                    |current: &mut Lamports, new: Option<u64>| -> Result<(), CommandError> {
+                        if let Some(v) = new {
+                            if v > current.get() {
+                                return Err(CommandError::Refused(
+                                    "limits can only be lowered remotely".into(),
+                                ));
+                            }
+                            *current = Lamports::new(v);
+                        }
+                        Ok(())
+                    };
+                lower(&mut l.max_notional_per_tx, *max_notional_per_tx)?;
+                lower(&mut l.max_total_exposure, *max_total_exposure)?;
+                lower(&mut l.max_fee_per_tx, *max_fee_per_tx)?;
+                lower(&mut l.max_tip_per_tx, *max_tip_per_tx)?;
+                lower(&mut l.daily_loss_stop, *daily_loss_stop)?;
+                if let Some(v) = max_open_positions {
+                    if *v > l.max_open_positions {
+                        return Err(CommandError::Refused(
+                            "limits can only be lowered remotely".into(),
+                        ));
+                    }
+                    l.max_open_positions = *v;
+                }
+                self.risk.set_limits(l);
+                Ok("limits lowered".into())
+            }
+            Command::Flatten { wallet } => {
+                let slot = self.state.slot();
+                let open: Vec<(WalletId, Pubkey)> = self
+                    .live
+                    .positions
+                    .open()
+                    .filter(|(w, _)| wallet.is_none_or(|x| x == w.0))
+                    .copied()
+                    .collect();
+                let mut emitted = 0;
+                for (w, mint) in open {
+                    let Some((units, _, _)) = self.live.positions.position(w, &mint) else {
+                        continue;
+                    };
+                    let positions = Positions {
+                        book: &self.live,
+                        state: &self.state,
+                        wallets: &self.addresses,
+                    };
+                    let view = self.state.view(&positions);
+                    let Some(pool) = view.pools_for_mint(&mint).into_iter().find(|p| p.tradable)
+                    else {
+                        self.note(
+                            "warn",
+                            format!(
+                                "flatten: no tradable pool for {}",
+                                tool_chain_tx::pubkey_to_base58(&mint)
+                            ),
+                        );
+                        continue;
+                    };
+                    let Some(quote) = view.quote(
+                        &pool.pool,
+                        Side::Sell,
+                        u64::try_from(units).unwrap_or(u64::MAX),
+                        1_000,
+                    ) else {
+                        continue;
+                    };
+                    let id = StrategyId("operator-flatten".into());
+                    let mut key = mint.as_bytes().to_vec();
+                    key.extend_from_slice(&slot.0.to_le_bytes());
+                    let intent = tool_strategy::common::swap_intent(
+                        &id,
+                        w,
+                        mint,
+                        &quote,
+                        (pool.base_decimals, pool.quote_decimals),
+                        tool_strategy::common::ExecutionCaps {
+                            fee_cap: self.risk.limits().max_fee_per_tx,
+                            tip_cap: Lamports::ZERO,
+                            slippage_bps: 1_000,
+                        },
+                        tool_strategy::common::Trigger { key: &key, slot },
+                    );
+                    self.pending.push(Candidate {
+                        intent,
+                        mode: Mode::Live,
+                    });
+                    emitted += 1;
+                }
+                Ok(format!("{emitted} exit intents queued through risk"))
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- status
+
+    /// A snapshot for the API. Contains no key material.
+    #[must_use]
+    pub fn status(&self) -> EngineStatus {
+        let marks = BTreeMap::new();
+        EngineStatus {
+            engine_id: self.config.engine_id.clone(),
+            slot: self.state.slot().0,
+            stream_lag_slots: self.state.lag(),
+            cluster: self.gate.cluster().name(),
+            live_gate: self.gate.check(now_unix()).err().map(|e| e.to_string()),
+            kill: format!("{:?}", self.global_kill()),
+            decode: self.state.stats().into(),
+            pools: self.state.pools().len(),
+            strategies: self
+                .specs
+                .iter()
+                .zip(&self.strategies)
+                .map(|(s, slot)| StrategyView {
+                    id: s.id.0.clone(),
+                    kind: format!("{:?}", s.kind),
+                    configured: format!("{:?}", slot.configured),
+                    effective: format!("{:?}", self.mode(&s.id)),
+                    wallets: s.wallets.iter().map(|w| w.0).collect(),
+                })
+                .collect(),
+            wallets: self
+                .wallets
+                .iter()
+                .map(|a| WalletView {
+                    id: a.spec.id.0,
+                    label: a.spec.label.clone(),
+                    address: tool_chain_tx::pubkey_to_base58(&a.spec.pubkey),
+                    health: format!("{:?}", a.health),
+                    inflight: a.inflight.map(|(i, n)| format!("{}#{n}", i.to_hex())),
+                    queued: a.queued(),
+                    live_sol: self.live.holdings(a.spec.id).map(|h| h.sol),
+                    paper_sol: self.paper.holdings(a.spec.id).map(|h| h.sol),
+                    exposure: self.risk.wallet_exposure(a.spec.id).get(),
+                })
+                .collect(),
+            attempts: self
+                .recent_attempts
+                .iter()
+                .rev()
+                .take(100)
+                .cloned()
+                .collect(),
+            live_pnl: (&self.live.report(&marks)).into(),
+            paper_pnl: (&self.paper.report(&marks)).into(),
+            limits: format!("{:?}", self.risk.limits()),
+            open_reservations: self.risk.open_count(),
+            total_exposure: self.risk.total_exposure().get(),
+            alerts_firing: self
+                .alerts
+                .firing()
+                .map(|a| format!("{:?} {}: {}", a.severity, a.key, a.summary))
+                .collect(),
+            alerts_history: self
+                .alerts
+                .history()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .take(100)
+                .map(|a| {
+                    format!(
+                        "slot {} {} {}: {}",
+                        a.slot.0,
+                        if a.firing { "FIRING" } else { "resolved" },
+                        a.key,
+                        a.summary
+                    )
+                })
+                .collect(),
+            log: self.log.iter().rev().take(200).cloned().collect(),
+            audit: self.audit.iter().rev().take(100).cloned().collect(),
+            analytics: self
+                .analytics
+                .land(&tool_exec_analytics::Query::default())
+                .ok()
+                .map(|l| format!("{l:?}")),
+            metrics: self.metrics.render_prometheus(),
+        }
+    }
+
+    /// Token intelligence for a mint.
+    #[must_use]
+    pub fn token(&self, mint: &Pubkey) -> tool_types::TokenFacts {
+        self.state.intel.facts(mint)
+    }
+
+    /// Wallet intelligence for an external wallet.
+    #[must_use]
+    pub fn wallet_intel(&self, wallet: &Pubkey) -> Option<tool_wallet_graph::WalletReport> {
+        self.state.graph.report(wallet)
+    }
+}

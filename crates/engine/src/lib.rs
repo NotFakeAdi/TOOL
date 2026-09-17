@@ -1,0 +1,20 @@
+//! The engine: one process holding the whole hot path.
+//!
+//! ```text
+//! ingest → market state → strategies → opportunity/risk → wallet actor
+//!   → build → journal → paper | simulate | sign → submit → confirm
+//!   → ledger from chain truth → risk release → reconciliation
+//! ```
+//!
+//! No network or database round trip sits between stages; the cluster is
+//! touched only to fetch a blockhash, simulate, submit and confirm.
+
+pub mod book;
+pub mod builder;
+pub mod control;
+pub mod engine;
+pub mod gate;
+pub mod status;
+pub mod wallets;
+
+pub use engine::{Cluster, Engine, EngineConfig, EngineParts, StrategySlot, Work};

@@ -1,0 +1,45 @@
+[package]
+name = "tool-engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "The hot path: ingest, strategies, opportunity, risk, build, sign, submit, confirm, reconcile."
+
+[lints]
+workspace = true
+
+[features]
+# Funded mainnet execution. Not enabled by any build in this repository.
+mainnet-live = []
+
+[dependencies]
+tool-adapters.workspace = true
+tool-alerts.workspace = true
+tool-blockhash.workspace = true
+tool-chain-state.workspace = true
+tool-chain-tx.workspace = true
+tool-errors.workspace = true
+tool-exec-analytics.workspace = true
+tool-execution.workspace = true
+tool-fees.workspace = true
+tool-journal.workspace = true
+tool-ledger.workspace = true
+tool-market.workspace = true
+tool-metrics.workspace = true
+tool-opportunity.workspace = true
+tool-risk.workspace = true
+tool-rpc.workspace = true
+tool-signer.workspace = true
+tool-strategy.workspace = true
+tool-txfmt.workspace = true
+tool-types.workspace = true
+tool-wallet-graph.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+tool-chain-state.workspace = true

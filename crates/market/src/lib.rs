@@ -13,6 +13,8 @@
 //! [`facts`] derives the strategy-facing [`PoolFacts`]; unknowable values
 //! stay `None`.
 
+pub mod state;
+
 use std::collections::BTreeMap;
 
 use thiserror::Error;

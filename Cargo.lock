@@ -5071,6 +5071,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "tool-engine"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tool-adapters",
+ "tool-alerts",
+ "tool-blockhash",
+ "tool-chain-state",
+ "tool-chain-tx",
+ "tool-errors",
+ "tool-exec-analytics",
+ "tool-execution",
+ "tool-fees",
+ "tool-journal",
+ "tool-ledger",
+ "tool-market",
+ "tool-metrics",
+ "tool-opportunity",
+ "tool-risk",
+ "tool-rpc",
+ "tool-signer",
+ "tool-strategy",
+ "tool-txfmt",
+ "tool-types",
+ "tool-wallet-graph",
+]
+
+[[package]]
 name = "tool-errors"
 version = "0.1.0"
 dependencies = [
@@ -5183,7 +5215,10 @@ dependencies = [
  "tool-adapters",
  "tool-chain-state",
  "tool-chain-tx",
+ "tool-strategy",
+ "tool-token-intel",
  "tool-types",
+ "tool-wallet-graph",
 ]
 
 [[package]]

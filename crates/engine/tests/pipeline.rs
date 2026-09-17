@@ -1,0 +1,514 @@
+//! The whole pipeline over real pump.fun curve state recorded from mainnet.
+//!
+//! - paper: a launch event → sniper → opportunity/risk → wallet actor →
+//!   builder → journal → paper fill with estimated costs → exit by rule;
+//! - live, against a scripted cluster: gate, signer revalidation, durable
+//!   journal before submission, identical-bytes rebroadcast, expiry, and a
+//!   new signature only for a new attempt after expiry;
+//! - operator commands cannot raise limits or modes.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use serde_json::Value;
+use tool_chain_state::AccountRecord;
+use tool_chain_tx::ChainTransaction;
+use tool_engine::control::{Command, KillScope, ModeArg};
+use tool_engine::gate::{Cluster as ClusterId, LiveGate};
+use tool_engine::wallets::WalletSpec;
+use tool_engine::{Cluster, Engine, EngineConfig, EngineParts, StrategySlot};
+use tool_execution::lifecycle::{ChainView, Router, SignedMember};
+use tool_execution::{DefaultV1Submission, RouteId};
+use tool_fees::{Congestion, TieredFeePolicy, Urgency};
+use tool_journal::{FileJournal, FileSyncer, RecordKind};
+use tool_ledger::Holdings;
+use tool_market::state::{MarketState, PoolEntry};
+use tool_metrics::Metrics;
+use tool_risk::RiskLimits;
+use tool_rpc::RpcError;
+use tool_rpc::solana::{Commitment, SignatureStatus, Simulation};
+use tool_signer::{LocalSigner, RateLimit, SigningKey};
+use tool_strategy::common::{ExitPolicy, ExitRule};
+use tool_strategy::sniper::{Sniper, SniperConfig};
+use tool_txfmt::V0Format;
+use tool_types::{
+    Certainty, EventKey, EventKind, EventProvenance, Lamports, MarketEvent, MarketPayload, Mode,
+    ProtocolId, Pubkey, Signature, Slot, SourceId, StrategyId, WalletId,
+};
+use tool_wallet_graph::GraphConfig;
+
+const WSOL: &str = "So11111111111111111111111111111111111111112";
+const MINT: &str = "4UpLwvdFvmNyEpZDPHuUfDkwckMqvHa92YHABQLapump";
+
+fn key(s: &str) -> Pubkey {
+    tool_chain_tx::pubkey_from_base58(s).unwrap()
+}
+
+fn temp(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("tool-engine-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn state() -> (MarketState, u64) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/mainnet/pump/litesvm/snapshot-sol.json");
+    let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let slot = doc["context_slot"].as_u64().unwrap();
+    let mut s = MarketState::new(
+        GraphConfig {
+            funding_link_lamports: 1_000_000_000,
+            co_trade_link: 3,
+            snipe_window_slots: 5,
+            scalp_hold_slots: 150,
+            hold_slots: 216_000,
+            min_closed_to_classify: 2,
+        },
+        vec![key(WSOL)],
+    );
+    for a in doc["accounts"].as_array().unwrap() {
+        if !a["exists"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        s.apply_account(AccountRecord {
+            pubkey: key(a["pubkey"].as_str().unwrap()),
+            owner: key(a["owner"].as_str().unwrap()),
+            lamports: a["lamports"].as_u64().unwrap_or_default(),
+            data: base64::engine::general_purpose::STANDARD
+                .decode(a["data_base64"].as_str().unwrap())
+                .unwrap()
+                .into(),
+            slot: Slot(slot),
+            write_version: 1,
+            executable: false,
+        });
+    }
+    let mint = key(MINT);
+    s.register_pool(
+        tool_market::pump_curve_address(&mint),
+        PoolEntry {
+            protocol: ProtocolId::PumpFun,
+            base_mint: mint,
+            quote_mint: key(WSOL),
+            first_seen: Slot(slot),
+        },
+    );
+    s.observe_cluster_slot(Slot(slot));
+    (s, slot)
+}
+
+fn sniper(mode: Mode) -> Sniper {
+    Sniper::new(SniperConfig {
+        id: StrategyId("sniper".into()),
+        mode,
+        wallets: vec![WalletId(1)],
+        protocols: vec![ProtocolId::PumpFun],
+        quote_mints: vec![key(WSOL)],
+        spend: 10_000_000,
+        daily_spend: 100_000_000,
+        min_liquidity: 1,
+        max_liquidity: None,
+        min_market_cap: None,
+        max_market_cap: None,
+        min_holders: None,
+        creator_denylist: vec![],
+        creator_allowlist: None,
+        max_creator_prior_launches: None,
+        require_no_mint_authority: true,
+        require_no_freeze_authority: true,
+        max_transfer_fee_bps: 0,
+        slippage_bps: 500,
+        fee_cap: Lamports::new(100_000),
+        tip_cap: Lamports::ZERO,
+        cooldown_slots: 0,
+        max_event_age_slots: 10,
+        max_stream_lag_slots: 5,
+        max_pending_slots: 5,
+        exit: ExitPolicy::new(vec![ExitRule::TimeStop { slots: 3 }]),
+    })
+}
+
+fn launch(slot: u64) -> MarketEvent {
+    let mint = key(MINT);
+    MarketEvent {
+        key: EventKey {
+            kind: EventKind::PoolCreated,
+            signature: Signature::new([7; 64]),
+            index: 0,
+        },
+        provenance: EventProvenance {
+            source_id: SourceId::Fixture,
+            certainty: Certainty::Confirmed,
+            slot: Slot(slot),
+            write_version: None,
+            recv_millis: 0,
+        },
+        payload: MarketPayload::PoolCreated {
+            protocol: ProtocolId::PumpFun,
+            pool: tool_market::pump_curve_address(&mint),
+            base_mint: mint,
+            quote_mint: key(WSOL),
+            creator: None,
+        },
+    }
+}
+
+fn engine(
+    dir: &Path,
+    mode: Mode,
+    allow_live: bool,
+    signer: Option<LocalSigner>,
+    wallet: Pubkey,
+) -> (Engine<FileSyncer>, u64) {
+    let (state, slot) = state();
+    let parts = EngineParts {
+        config: EngineConfig {
+            engine_id: "test".into(),
+            max_attempts: 2,
+            queue_ttl_slots: 50,
+            stuck_slots: 1_000,
+            fee: tool_engine::builder::FeeInputs {
+                urgency: Urgency::Normal,
+                congestion: Congestion {
+                    typical_priority_fee: Lamports::new(5_000),
+                },
+                execution_units: 200_000,
+            },
+            tip_accounts: vec![],
+            paper_balance: 1_000_000_000,
+            reconcile_every_slots: 1_000_000,
+            alert_thresholds: tool_alerts::Thresholds::default(),
+            alert_log: Some(dir.join("alerts.jsonl")),
+            audit_log: Some(dir.join("audit.jsonl")),
+        },
+        state,
+        strategies: vec![StrategySlot {
+            strategy: Box::new(sniper(mode)),
+            configured: mode,
+        }],
+        limits: RiskLimits::canary(),
+        priorities: BTreeMap::new(),
+        wallets: vec![WalletSpec {
+            id: WalletId(1),
+            pubkey: wallet,
+            label: "w1".into(),
+            max_mode: Mode::Live,
+            max_queue: 4,
+        }],
+        journal: FileJournal::open(dir.join("journal.bin"), FileSyncer).unwrap(),
+        signer,
+        format: Box::new(V0Format),
+        fees: Box::new(TieredFeePolicy::default()),
+        submission: Box::new(DefaultV1Submission),
+        gate: LiveGate::new(allow_live, ClusterId::Devnet, dir.join("arm")),
+        metrics: Arc::new(Metrics::new()),
+    };
+    (Engine::new(parts), slot)
+}
+
+#[test]
+fn paper_round_trip_on_recorded_curve_state() {
+    let dir = temp("paper");
+    let (mut e, slot) = engine(&dir, Mode::Paper, false, None, Pubkey::new([9; 32]));
+    e.on_market_event(&launch(slot));
+    e.tick(Slot(slot + 1), None);
+    let status = e.status();
+    assert_eq!(status.attempts.len(), 1, "{:?}", status.log);
+    let buy = &status.attempts[0];
+    assert_eq!(
+        (buy.mode.as_str(), buy.outcome.as_str()),
+        ("paper", "paper_complete")
+    );
+    assert!(buy.fee >= 5_000, "estimated fee charged: {}", buy.fee);
+    assert_eq!(
+        status.live_pnl.unpriced.len(),
+        0,
+        "the live book is untouched"
+    );
+    assert_eq!(
+        status.paper_pnl.unpriced.len(),
+        1,
+        "one paper position, unpriced (no marks)"
+    );
+    let sol_after_buy = status.wallets[0].paper_sol.unwrap();
+    assert!(sol_after_buy <= 1_000_000_000 - 10_000_000);
+
+    // Time stop after 3 slots: the exit is sized from the paper position.
+    e.on_slot(Slot(slot + 5));
+    e.tick(Slot(slot + 5), None);
+    let status = e.status();
+    assert_eq!(status.attempts.len(), 2, "{:?}", status.log);
+    assert!(status.paper_pnl.unpriced.is_empty(), "position closed");
+    assert_ne!(status.paper_pnl.realized, "0");
+
+    // Journal: planned then terminal for both attempts, nothing signed.
+    let recovery = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
+    let kinds: Vec<RecordKind> = recovery.records.iter().map(|r| r.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            RecordKind::Planned,
+            RecordKind::Terminal,
+            RecordKind::Planned,
+            RecordKind::Terminal
+        ]
+    );
+    assert_eq!(status.open_reservations, 0);
+}
+
+struct Scripted {
+    height: Cell<u64>,
+    sent: RefCell<Vec<Vec<u8>>>,
+}
+
+impl ChainView for Scripted {
+    fn block_height(&self, _: Commitment) -> Result<u64, RpcError> {
+        Ok(self.height.get())
+    }
+    fn statuses(&self, s: &[Signature]) -> Result<Vec<Option<SignatureStatus>>, RpcError> {
+        Ok(vec![None; s.len()])
+    }
+}
+
+impl Router for Scripted {
+    fn submit(&self, route: RouteId, members: &[SignedMember]) -> Result<Option<String>, RpcError> {
+        assert_eq!(route, RouteId::Rpc);
+        for m in members {
+            self.sent.borrow_mut().push(m.bytes.clone());
+        }
+        Ok(None)
+    }
+}
+
+impl Cluster for Scripted {
+    fn latest_blockhash(&self) -> Result<([u8; 32], u64), RpcError> {
+        let h = self.height.get();
+        let mut hash = [0u8; 32];
+        hash[..8].copy_from_slice(&h.to_le_bytes());
+        Ok((hash, h + 10))
+    }
+    fn block_height(&self) -> Result<u64, RpcError> {
+        Ok(self.height.get())
+    }
+    fn simulate(&self, _: &[u8]) -> Result<Simulation, RpcError> {
+        Err(RpcError::Transport {
+            method: "simulateTransaction".into(),
+            reason: "not scripted".into(),
+        })
+    }
+    fn transaction(&self, _: &Signature) -> Result<Option<ChainTransaction>, RpcError> {
+        Ok(None)
+    }
+    fn holdings(&self, _: &Pubkey) -> Result<Holdings, RpcError> {
+        Ok(Holdings {
+            sol: 5_000_000_000,
+            tokens: BTreeMap::new(),
+        })
+    }
+    fn chain(&self) -> &dyn ChainView {
+        self
+    }
+    fn router(&self) -> &dyn Router {
+        self
+    }
+}
+
+fn signer() -> LocalSigner {
+    LocalSigner::new(
+        vec![SigningKey::from_seed(&[42; 32])],
+        RateLimit {
+            max_signatures: 10,
+            window_slots: 100,
+        },
+        None,
+    )
+}
+
+#[test]
+fn live_path_journals_before_sending_rebroadcasts_identical_bytes_and_resigns_only_a_new_attempt() {
+    let dir = temp("live");
+    let key = SigningKey::from_seed(&[42; 32]);
+    let wallet = key.pubkey();
+    let cluster = Scripted {
+        height: Cell::new(1_000),
+        sent: RefCell::new(Vec::new()),
+    };
+
+    // Not armed: refused before anything is journaled.
+    let (mut e, slot) = engine(&dir, Mode::Live, true, Some(signer()), wallet);
+    e.open_live_wallet(WalletId(1), &cluster).unwrap();
+    e.on_market_event(&launch(slot));
+    e.tick(Slot(slot + 1), Some(&cluster));
+    assert!(cluster.sent.borrow().is_empty());
+    assert!(
+        e.status()
+            .log
+            .iter()
+            .any(|l| l.message.contains("live gate")),
+        "{:?}",
+        e.status().log
+    );
+
+    // Armed for devnet.
+    let dir = temp("live-armed");
+    let (mut e, slot) = engine(&dir, Mode::Live, true, Some(signer()), wallet);
+    LiveGate::new(true, ClusterId::Devnet, dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    e.open_live_wallet(WalletId(1), &cluster).unwrap();
+    e.on_market_event(&launch(slot));
+    e.tick(Slot(slot + 1), Some(&cluster));
+    let first = cluster.sent.borrow().clone();
+    assert_eq!(first.len(), 1, "{:?}", e.status().log);
+    let decoded = tool_chain_tx::wire::decode(&first[0]).unwrap();
+    assert!(tool_signer::verify(
+        &wallet,
+        &tool_chain_tx::wire::message_bytes(&decoded).unwrap(),
+        &decoded.signatures[0]
+    ));
+
+    // Pending, far from expiry: the same bytes again, never new ones.
+    cluster.height.set(1_002);
+    e.tick(Slot(slot + 2), Some(&cluster));
+    {
+        let sent = cluster.sent.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1], sent[0], "rebroadcast must be byte-identical");
+    }
+
+    // Past last valid height at finalized: expired, reservation released,
+    // a new attempt is a new decision with a new blockhash and signature.
+    cluster.height.set(1_011);
+    e.tick(Slot(slot + 3), Some(&cluster));
+    e.on_slot(Slot(slot + 4));
+    e.tick(Slot(slot + 4), Some(&cluster));
+    let status = e.status();
+    assert!(
+        status.attempts.iter().any(|a| a.outcome == "expired"),
+        "{:?}",
+        status.log
+    );
+    let sent = cluster.sent.borrow();
+    let first_sig = tool_chain_tx::wire::decode(&sent[0]).unwrap().signatures[0];
+    let last_sig = tool_chain_tx::wire::decode(sent.last().unwrap())
+        .unwrap()
+        .signatures[0];
+    assert_ne!(
+        last_sig, first_sig,
+        "the new attempt is signed anew, over a new blockhash"
+    );
+    let recovery = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
+    let kinds: Vec<(u32, RecordKind)> = recovery
+        .records
+        .iter()
+        .map(|r| (r.attempt, r.kind))
+        .collect();
+    // Planned and Signed precede the first Submitted of each attempt.
+    for attempt in 0..=1 {
+        let of: Vec<RecordKind> = kinds
+            .iter()
+            .filter(|(a, _)| *a == attempt)
+            .map(|(_, k)| *k)
+            .collect();
+        assert_eq!(
+            &of[..3],
+            &[
+                RecordKind::Planned,
+                RecordKind::Signed,
+                RecordKind::Submitted
+            ],
+            "attempt {attempt}: {of:?}"
+        );
+    }
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|(a, k)| *a == 0 && *k == RecordKind::Terminal)
+            .count(),
+        1
+    );
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn commands_lower_but_never_raise() {
+    let dir = temp("commands");
+    let (mut e, _) = engine(&dir, Mode::Paper, false, None, Pubkey::new([9; 32]));
+    assert!(
+        e.command(
+            Command::SetMode {
+                strategy: "sniper".into(),
+                mode: ModeArg::Live
+            },
+            "op"
+        )
+        .is_err()
+    );
+    assert!(
+        e.command(
+            Command::SetMode {
+                strategy: "sniper".into(),
+                mode: ModeArg::Off
+            },
+            "op"
+        )
+        .is_ok()
+    );
+    assert_eq!(e.mode(&StrategyId("sniper".into())), Mode::Off);
+    assert!(
+        e.command(
+            Command::ReduceLimits {
+                max_notional_per_tx: Some(u64::MAX),
+                max_total_exposure: None,
+                max_fee_per_tx: None,
+                max_tip_per_tx: None,
+                daily_loss_stop: None,
+                max_open_positions: None
+            },
+            "op"
+        )
+        .is_err()
+    );
+    assert!(
+        e.command(
+            Command::ReduceLimits {
+                max_notional_per_tx: Some(1),
+                max_total_exposure: None,
+                max_fee_per_tx: None,
+                max_tip_per_tx: None,
+                daily_loss_stop: None,
+                max_open_positions: None
+            },
+            "op"
+        )
+        .is_ok()
+    );
+    assert!(
+        e.command(
+            Command::Kill {
+                scope: KillScope::Global
+            },
+            "op"
+        )
+        .is_ok()
+    );
+    assert!(
+        e.command(Command::Resume {}, "op").is_err(),
+        "an engaged kill switch is not cleared remotely"
+    );
+    assert!(e.command(Command::Pause {}, "op").is_err());
+    let audit = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert_eq!(audit.lines().count(), 7);
+    assert!(audit.contains("\"actor\":\"op\""));
+}

@@ -34,6 +34,14 @@ tool-adapter-conformance = { path = "crates/adapter-conformance" }
 tool-rpc = { path = "crates/rpc" }
 tool-ledger = { path = "crates/ledger" }
 tool-market = { path = "crates/market" }
+tool-engine = { path = "crates/engine" }
+tool-opportunity = { path = "crates/opportunity" }
+tool-backtest = { path = "crates/backtest" }
+tool-exec-analytics = { path = "crates/exec-analytics" }
+tool-alerts = { path = "crates/alerts" }
+tool-scanner = { path = "crates/scanner" }
+tool-wallet-graph = { path = "crates/wallet-graph" }
+tool-token-intel = { path = "crates/token-intel" }
 
 # external
 arc-swap = "1"

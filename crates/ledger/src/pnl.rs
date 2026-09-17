@@ -187,6 +187,23 @@ impl PositionBook {
             .map_or(0, |l| l.iter().map(|x| x.units).sum())
     }
 
+    /// Units, remaining cost and the oldest lot's slot for a position.
+    #[must_use]
+    pub fn position(&self, wallet: WalletId, mint: &Pubkey) -> Option<(u128, u128, Slot)> {
+        let lots = self.lots.get(&(wallet, *mint))?;
+        let first = lots.front()?;
+        Some((
+            lots.iter().map(|l| l.units).sum(),
+            lots.iter().map(|l| l.cost).sum(),
+            first.slot,
+        ))
+    }
+
+    /// Every open (wallet, mint).
+    pub fn open(&self) -> impl Iterator<Item = &(WalletId, Pubkey)> {
+        self.lots.keys()
+    }
+
     /// A report, valuing positions at the marks supplied.
     #[must_use]
     pub fn report(&self, marks: &BTreeMap<Pubkey, MarkPrice>) -> PnlReport {
