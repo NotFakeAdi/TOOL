@@ -27,6 +27,7 @@
 //! fixture-recorder tx       <out-dir> <signature>...
 //! fixture-recorder accounts <out-file> <address>...
 //! fixture-recorder program  <out-dir> <name> <program-id>
+//! fixture-recorder idl      <out-dir> <name> <program-id>
 //! ```
 
 mod rpc;
@@ -182,6 +183,7 @@ fn main() -> ExitCode {
         Some("tx") if args.len() >= 3 => record_named(&rpc, &args[1], &args[2..]),
         Some("accounts") if args.len() >= 3 => record_accounts(&rpc, &args[1], &args[2..]),
         Some("program") if args.len() == 4 => dump_program(&rpc, &args[1], &args[2], &args[3]),
+        Some("idl") if args.len() == 4 => dump_idl(&rpc, &args[1], &args[2], &args[3]),
         _ => {
             eprintln!(
                 "usage:\n  fixture-recorder sample <out-dir> <address> <count>\n  fixture-recorder successful <out-dir> <address> <count>\n  fixture-recorder invoking <out-dir> <address> <count>\n  fixture-recorder failing <out-dir> <address> <count>\n  fixture-recorder failing-code <out-dir> <address> <count> <code,code,...>\n  fixture-recorder history <out-dir> <address> <count>\n  fixture-recorder tx <out-dir> <signature>...\n  fixture-recorder accounts <out-file> <address>...\n  fixture-recorder program <out-dir> <name> <program-id>"
@@ -585,6 +587,78 @@ fn trim_elf(elf: &[u8]) -> Result<&[u8], RecordError> {
 /// Layouts (loader-v3 `UpgradeableLoaderState`, bincode): `Program` is
 /// `u32 tag = 2 ‖ programdata address`; `ProgramData` is `u32 tag = 3 ‖ u64
 /// deploy slot ‖ Option<Pubkey> upgrade authority` = 45 bytes, then the ELF.
+/// Record the Anchor IDL a program published on chain: the account at
+/// `create_with_seed(find_program_address([], program), "anchor:idl",
+/// program)`, whose data is an 8-byte discriminator, a 32-byte authority, a
+/// u32 length and that many bytes of zlib-compressed JSON.
+fn dump_idl(rpc: &Rpc, out_dir: &str, name: &str, program_id: &str) -> Result<(), RecordError> {
+    use std::io::Read as _;
+    let program = tool_chain_tx::pubkey_from_base58(program_id)
+        .map_err(|e| RecordError::Invalid(format!("{program_id}: {e}")))?;
+    let (base, _) = tool_adapters::pda::find_program_address(&[], &program)
+        .ok_or_else(|| RecordError::Invalid("no program address for the IDL base".into()))?;
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, base.as_bytes());
+    sha2::Digest::update(&mut hasher, b"anchor:idl");
+    sha2::Digest::update(&mut hasher, program.as_bytes());
+    let address: [u8; 32] = sha2::Digest::finalize(hasher).into();
+    let address = bs58::encode(address).into_string();
+    let result = rpc.call(
+        "getAccountInfo",
+        json!([address, {"encoding": "base64", "commitment": "finalized"}]),
+    )?;
+    let value = &result["value"];
+    if value.is_null() {
+        return Err(RecordError::Invalid(format!(
+            "{program_id} publishes no on-chain IDL (account {address} does not exist)"
+        )));
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(value["data"][0].as_str().unwrap_or_default())
+        .map_err(|_| RecordError::Invalid("IDL account data is not base64".into()))?;
+    if data.len() < 44 {
+        return Err(RecordError::Invalid(
+            "IDL account shorter than its header".into(),
+        ));
+    }
+    let len = u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize;
+    let compressed = data
+        .get(44..44 + len)
+        .ok_or_else(|| RecordError::Invalid("IDL length exceeds the account".into()))?;
+    let mut json_bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed)
+        .read_to_end(&mut json_bytes)
+        .map_err(|e| RecordError::Invalid(format!("IDL does not inflate: {e}")))?;
+    let idl: Value = serde_json::from_slice(&json_bytes)
+        .map_err(|e| RecordError::Invalid(format!("IDL is not JSON: {e}")))?;
+    let mut writer = Writer::new();
+    let out = PathBuf::from(out_dir);
+    let file = format!("{name}.idl.json");
+    let hash = writer.write(&out.join(&file), &pretty(&idl))?;
+    let manifest_path = out.join("idl-manifest.json");
+    let mut manifest: Value = fs::read(&manifest_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({"kind": "anchor-idl", "entries": []}));
+    let entries = manifest["entries"]
+        .as_array_mut()
+        .ok_or_else(|| RecordError::Invalid("manifest entries is not an array".to_owned()))?;
+    entries.retain(|e| e["name"] != json!(name));
+    entries.push(json!({
+        "name": name,
+        "file": file,
+        "program_id": program_id,
+        "idl_account": address,
+        "endpoint": rpc.endpoint(),
+        "context_slot": result["context"]["slot"],
+        "recorded_unix": now_unix(),
+        "blake3": hash,
+    }));
+    writer.write(&manifest_path, &pretty(&manifest))?;
+    println!("recorded {file} from {address}");
+    Ok(())
+}
+
 fn dump_program(rpc: &Rpc, out_dir: &str, name: &str, program_id: &str) -> Result<(), RecordError> {
     const LOADER_V3: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
     const HEADER: usize = 4 + 8 + 1 + 32;

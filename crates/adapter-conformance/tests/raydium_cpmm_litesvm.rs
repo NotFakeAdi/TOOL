@@ -12,7 +12,7 @@
 
 mod harness;
 
-use harness::{Snapshot, Vm, changed, undeclared_writes};
+use harness::{Snapshot, Vm, changed, undeclared_writes, unnecessary_writes};
 use litesvm::types::FailedTransactionMetadata;
 use solana_instruction::error::InstructionError;
 use solana_transaction_error::TransactionError;
@@ -182,6 +182,7 @@ fn a_built_swap_executes_and_fills_the_quoted_amount() {
         .token_balance(&fixture.user_quote)
         .expect("user quote account");
 
+    let pre = vm.clone();
     let result = vm.send(&built.instructions[0], &fixture.user);
     let meta = result
         .as_ref()
@@ -215,6 +216,11 @@ fn a_built_swap_executes_and_fills_the_quoted_amount() {
     assert!(
         undeclared.is_empty(),
         "accounts written without being declared writable: {undeclared:?}"
+    );
+    let unnecessary = unnecessary_writes(&pre, &built.instructions[0], &fixture.user, &written);
+    assert!(
+        unnecessary.is_empty(),
+        "accounts declared writable that the program does not need writable: {unnecessary:?}"
     );
     assert!(
         written.contains(&fixture.pool_key),
@@ -365,6 +371,7 @@ fn a_built_exact_output_buy_executes_and_fills_the_quoted_amount() {
         .token_balance(&fixture.user_quote)
         .expect("quote account");
 
+    let pre = vm.clone();
     let result = vm.send(&built.instructions[0], &fixture.user);
     result
         .as_ref()
@@ -387,5 +394,10 @@ fn a_built_exact_output_buy_executes_and_fills_the_quoted_amount() {
     assert!(
         undeclared.is_empty(),
         "accounts written without being declared writable: {undeclared:?}"
+    );
+    let unnecessary = unnecessary_writes(&pre, &built.instructions[0], &fixture.user, &written);
+    assert!(
+        unnecessary.is_empty(),
+        "accounts declared writable that the program does not need writable: {unnecessary:?}"
     );
 }

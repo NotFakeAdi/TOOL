@@ -241,6 +241,7 @@ impl Programs {
 }
 
 /// A VM with the dumped programs and a recorded snapshot installed.
+#[derive(Clone)]
 pub struct Vm {
     pub svm: LiteSVM,
 }
@@ -432,6 +433,41 @@ pub fn undeclared_writes(lock_set: &LockSet, written: &[Pubkey], payer: &Pubkey)
         .filter(|key| *key != payer && !lock_set.writable.contains(key))
         .copied()
         .collect()
+}
+
+/// The stricter half of lock-set validation: declared-writable accounts
+/// the program does not need writable. Every writable account the swap left
+/// unchanged is downgraded to read-only on a copy of the pre-swap VM; if the
+/// instruction still succeeds, the write lock was broader than required and
+/// would contend for nothing.
+pub fn unnecessary_writes(
+    pre: &Vm,
+    instruction: &Instruction,
+    payer: &Pubkey,
+    written: &[Pubkey],
+) -> Vec<Pubkey> {
+    let mut out = Vec::new();
+    for meta in &instruction.accounts {
+        if !meta.is_writable
+            || meta.is_signer
+            || meta.pubkey == *payer
+            || written.contains(&meta.pubkey)
+            || out.contains(&meta.pubkey)
+        {
+            continue;
+        }
+        let mut vm = pre.clone();
+        let mut ix = instruction.clone();
+        for a in &mut ix.accounts {
+            if a.pubkey == meta.pubkey {
+                a.is_writable = false;
+            }
+        }
+        if vm.send(&ix, payer).is_ok() {
+            out.push(meta.pubkey);
+        }
+    }
+    out
 }
 
 impl tool_market::AccountSource for Snapshot {

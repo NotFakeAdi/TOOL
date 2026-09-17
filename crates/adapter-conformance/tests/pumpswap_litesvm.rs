@@ -19,7 +19,7 @@
 
 mod harness;
 
-use harness::{Snapshot, Vm, changed, undeclared_writes};
+use harness::{Snapshot, Vm, changed, undeclared_writes, unnecessary_writes};
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
 use solana_instruction::error::InstructionError;
 use solana_transaction_error::TransactionError;
@@ -213,6 +213,7 @@ impl Fixture {
         let base_before = vm.token_balance(&self.user_base).expect("base account");
         let quote_before = vm.token_balance(&self.user_quote).expect("quote account");
 
+        let pre = vm.clone();
         let result = vm.send(&built.instructions[0], &self.user);
         let meta = result.as_ref().unwrap_or_else(|e| {
             panic!(
@@ -248,6 +249,11 @@ impl Fixture {
             undeclared.is_empty(),
             "{}: {log}: accounts written without being declared writable: {undeclared:?}",
             self.file
+        );
+        let unnecessary = unnecessary_writes(&pre, &built.instructions[0], &self.user, &written);
+        assert!(
+            unnecessary.is_empty(),
+            "accounts declared writable that the program does not need writable: {unnecessary:?}"
         );
         assert!(
             written.contains(&self.pool.state.base_token_account),

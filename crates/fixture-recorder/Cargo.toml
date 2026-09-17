@@ -14,6 +14,9 @@ name = "fixture-recorder"
 path = "src/main.rs"
 
 [dependencies]
+tool-adapters.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2.workspace = true
 tool-chain-tx.workspace = true
 tool-types.workspace = true
 tool-storage-guard.workspace = true

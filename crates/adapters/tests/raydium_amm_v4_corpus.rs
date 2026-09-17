@@ -278,3 +278,36 @@ fn every_recorded_amm_v4_swap_reconstructs_to_the_base_unit() {
         tally.exact_log
     );
 }
+
+/// How mainnet traders lock the AMM account: the evidence behind keeping it
+/// writable in the adapter's lock set.
+#[test]
+fn amm_account_lock_usage_on_mainnet() {
+    let mut counts: BTreeMap<(bool, bool, bool), usize> = BTreeMap::new();
+    for rec in load_protocol("raydium-amm-v4") {
+        let tx = &rec.tx;
+        let Ok(swaps) = raydium_amm_v4::decode_swaps(tx) else {
+            continue;
+        };
+        for s in swaps {
+            let Some(index) = tx.account_keys.iter().position(|k| *k == s.accounts.amm) else {
+                continue;
+            };
+            let v2 = matches!(
+                s.instruction,
+                SwapInstruction::BaseIn { v2: true, .. }
+                    | SwapInstruction::BaseOut { v2: true, .. }
+            );
+            *counts
+                .entry((v2, tx.is_requested_writable(index), tx.failed()))
+                .or_default() += 1;
+        }
+    }
+    println!("(v2, amm writable, failed) -> count: {counts:?}");
+    let total: usize = counts.values().sum();
+    assert!(total > 100, "{counts:?}");
+    assert!(
+        counts.keys().all(|(_, writable, _)| *writable),
+        "a recorded swap locked the AMM read-only; revisit the adapter's lock set: {counts:?}"
+    );
+}

@@ -6,7 +6,7 @@
 
 mod harness;
 
-use harness::{Snapshot, Vm, changed, undeclared_writes};
+use harness::{Snapshot, Vm, changed, undeclared_writes, unnecessary_writes};
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
 use solana_instruction::error::InstructionError;
 use solana_transaction_error::TransactionError;
@@ -173,6 +173,7 @@ fn a_built_swap_executes_and_fills_the_quoted_amount() {
         .token_balance(&fixture.user_quote)
         .expect("quote account");
 
+    let pre = vm.clone();
     let result = vm.send(&built.instructions[0], &fixture.user);
     let meta = result
         .as_ref()
@@ -200,6 +201,19 @@ fn a_built_swap_executes_and_fills_the_quoted_amount() {
     assert!(
         undeclared.is_empty(),
         "accounts written without being declared writable: {undeclared:?}"
+    );
+    let unnecessary = unnecessary_writes(&pre, &built.instructions[0], &fixture.user, &written);
+    // The AMM account is kept writable although this execution did not
+    // write it: its state has fields the program updates conditionally, and
+    // every recorded mainnet swap (193 of 193) locks it writable
+    // (`amm_account_lock_usage_on_mainnet`). Everything else must be needed.
+    let unnecessary: Vec<Pubkey> = unnecessary
+        .into_iter()
+        .filter(|k| *k != fixture.amm_key)
+        .collect();
+    assert!(
+        unnecessary.is_empty(),
+        "accounts declared writable that the program does not need writable: {unnecessary:?}"
     );
     // The v2 swap path writes only `recent_epoch` back to the AMM account,
     // which is unchanged inside one epoch, so that account can be
@@ -367,6 +381,7 @@ fn a_built_exact_output_buy_executes_and_fills_the_quoted_amount() {
         .token_balance(&fixture.user_quote)
         .expect("quote account");
 
+    let pre = vm.clone();
     let result = vm.send(&built.instructions[0], &fixture.user);
     result
         .as_ref()
@@ -389,5 +404,18 @@ fn a_built_exact_output_buy_executes_and_fills_the_quoted_amount() {
     assert!(
         undeclared.is_empty(),
         "accounts written without being declared writable: {undeclared:?}"
+    );
+    let unnecessary = unnecessary_writes(&pre, &built.instructions[0], &fixture.user, &written);
+    // The AMM account is kept writable although this execution did not
+    // write it: its state has fields the program updates conditionally, and
+    // every recorded mainnet swap (193 of 193) locks it writable
+    // (`amm_account_lock_usage_on_mainnet`). Everything else must be needed.
+    let unnecessary: Vec<Pubkey> = unnecessary
+        .into_iter()
+        .filter(|k| *k != fixture.amm_key)
+        .collect();
+    assert!(
+        unnecessary.is_empty(),
+        "accounts declared writable that the program does not need writable: {unnecessary:?}"
     );
 }
