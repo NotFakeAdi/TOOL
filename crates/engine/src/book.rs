@@ -69,6 +69,15 @@ impl Book {
         side: Side,
         effects: &WalletEffects,
     ) -> (i128, i8) {
+        self.apply_holdings_and_costs(wallet, effects);
+        let units = effects.tokens.get(&mint).copied().unwrap_or(0);
+        let lamports = effects.trade_sol_including_wsol();
+        self.fills += 1;
+        self.record_trade(wallet, mint, side, units, lamports, effects.slot)
+    }
+
+    /// Apply a transaction's balance changes and cost lines, without trades.
+    pub fn apply_holdings_and_costs(&mut self, wallet: WalletId, effects: &WalletEffects) {
         if let Some(h) = self.holdings.get_mut(&wallet) {
             h.apply(effects);
         }
@@ -78,10 +87,6 @@ impl Book {
             0,
             i128::from(effects.rent_deposits) - i128::from(effects.rent_reclaimed),
         );
-        let units = effects.tokens.get(&mint).copied().unwrap_or(0);
-        let lamports = effects.trade_sol_including_wsol();
-        self.fills += 1;
-        self.record_trade(wallet, mint, side, units, lamports, effects.slot)
     }
 
     /// Record a trade: `units` base delta (positive on buys) against

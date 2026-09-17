@@ -131,11 +131,22 @@ struct Tracked {
     outcome: Option<Outcome>,
 }
 
-struct JournalView<'a, S: Syncer>(&'a FileJournal<S>);
+struct JournalView<'a, S: Syncer> {
+    journal: &'a FileJournal<S>,
+    /// The journaled head of a bundle, and the legs it covers.
+    group: Option<(IntentId, Vec<IntentId>)>,
+}
 
 impl<S: Syncer> JournalCheck for JournalView<'_, S> {
     fn is_journaled(&self, intent: &IntentId, attempt: u32) -> bool {
-        self.0.progress(intent, attempt).planned
+        match &self.group {
+            // Bundle legs are signed under their own intent ids; the plan is
+            // journaled once, under the head, before any leg is signed.
+            Some((head, legs)) if legs.contains(intent) => {
+                self.journal.progress(head, attempt).planned
+            }
+            _ => self.journal.progress(intent, attempt).planned,
+        }
     }
 }
 
@@ -205,6 +216,7 @@ pub struct Engine<S: Syncer> {
     disk_used_bps: Option<u16>,
     /// Next attempt number for intents re-planned after expiry.
     next_attempt: BTreeMap<IntentId, u32>,
+    bundler: tool_execution::bundle::Bundler,
 }
 
 const fn mode_of(m: ModeArg) -> Mode {
@@ -235,6 +247,29 @@ fn pnl_view(r: &tool_ledger::PnlReport) -> PnlView {
                 )
             })
             .collect(),
+    }
+}
+
+/// Tip-account choice needs unpredictability, not cryptographic strength:
+/// splitmix64 seeded from the clock.
+struct SeedRng(u64);
+
+impl SeedRng {
+    fn from_time() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self(u64::try_from(nanos & u128::from(u64::MAX)).unwrap_or(0))
+    }
+}
+
+impl tool_types::Rng for SeedRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 }
 
@@ -329,6 +364,7 @@ impl<S: Syncer> Engine<S> {
             .map(|(spec, slot)| (spec.id.clone(), slot.configured))
             .collect();
         let addresses = parts.wallets.iter().map(|w| (w.id, w.pubkey)).collect();
+        let addresses_for_bundler: Vec<Pubkey> = parts.wallets.iter().map(|w| w.pubkey).collect();
         let mut paper = Book::new(BookKind::Paper);
         for w in &parts.wallets {
             paper.open_wallet(
@@ -383,6 +419,7 @@ impl<S: Syncer> Engine<S> {
             journal_ok: true,
             disk_used_bps: None,
             next_attempt: BTreeMap::new(),
+            bundler: tool_execution::bundle::Bundler::new(addresses_for_bundler),
         }
     }
 
@@ -975,6 +1012,26 @@ impl<S: Syncer> Engine<S> {
             Err(e) => return self.abandon(&work, &format!("build: {e}")),
         };
         self.metrics.record(Stage::Build, elapsed(start));
+        let tip = work
+            .legs
+            .iter()
+            .map(|l| l.intent.tip_cap.get())
+            .max()
+            .unwrap_or(0);
+        let too_large = matches!(
+            self.format.compile(&built.draft),
+            Err(tool_txfmt::CompileError::TooLarge { .. })
+        );
+        if tip > 0 || (too_large && work.legs.len() > 1) {
+            return self.live_bundle(
+                wallet,
+                work,
+                slot,
+                cluster,
+                (blockhash, last_valid, height),
+                tip,
+            );
+        }
         let id = work.legs[0].intent.intent_id;
         let address = self.addresses.get(&wallet).copied().unwrap_or_default();
         let max_fee = work
@@ -1005,7 +1062,10 @@ impl<S: Syncer> Engine<S> {
         }
         let start = Instant::now();
         let signed = {
-            let journal = JournalView(&self.journal);
+            let journal = JournalView {
+                journal: &self.journal,
+                group: None,
+            };
             let signer = self.signer.as_mut().expect("checked above");
             signer.sign(
                 &SignRequest {
@@ -1090,6 +1150,227 @@ impl<S: Syncer> Engine<S> {
         );
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the bundle path reads top to bottom in stage order"
+    )]
+    fn live_bundle(
+        &mut self,
+        wallet: WalletId,
+        work: Work,
+        slot: Slot,
+        cluster: &dyn Cluster,
+        (blockhash, last_valid, height): ([u8; 32], u64, u64),
+        tip: u64,
+    ) {
+        if self.config.tip_accounts.is_empty() {
+            return self.abandon(
+                &work,
+                "bundle route needs published tip accounts; none are configured",
+            );
+        }
+        let tip = tip.max(tool_execution::MIN_TIP_LAMPORTS);
+        let tip_cap = self.risk.limits().max_tip_per_tx.get();
+        if tip > tip_cap {
+            return self.abandon(
+                &work,
+                &format!("bundle tip {tip} exceeds the risk cap {tip_cap}"),
+            );
+        }
+        let address = self.addresses.get(&wallet).copied().unwrap_or_default();
+        // Each leg is its own transaction.
+        let mut legs = Vec::with_capacity(work.legs.len());
+        let mut built_legs = Vec::with_capacity(work.legs.len());
+        for leg in &work.legs {
+            let built = match builder::build(
+                &[&leg.intent],
+                address,
+                &self.state,
+                blockhash,
+                self.format.as_ref(),
+                self.fees.as_ref(),
+                self.config.fee,
+            ) {
+                Ok(b) => b,
+                Err(e) => return self.abandon(&work, &format!("build: {e}")),
+            };
+            legs.push(tool_execution::bundle::BundleLeg {
+                intent_id: leg.intent.intent_id,
+                draft: built.draft.clone(),
+            });
+            built_legs.push(built);
+        }
+        // The wallet and its token accounts are written by every leg on purpose.
+        let mut intended: Vec<Pubkey> = vec![address];
+        for b in &built_legs {
+            intended.extend(b.creates.iter().copied());
+        }
+        let request = tool_execution::bundle::BundleRequest {
+            legs,
+            atomic: true,
+            intended_conflicts: intended,
+            expected_profit: None,
+        };
+        let policy = tool_execution::bundle::TipInLastLeg {
+            source: tool_execution::TipSource::Fixed(Lamports::new(tip)),
+        };
+        let mut rng = SeedRng::from_time();
+        let assembled = match self.bundler.assemble(
+            request,
+            self.format.as_ref(),
+            &tool_execution::bundle::TipInputs {
+                policy: &policy,
+                conditions: tool_execution::TipConditions {
+                    floor: Lamports::new(tool_execution::MIN_TIP_LAMPORTS),
+                    expected_profit: None,
+                },
+                limits: tool_execution::TipLimits {
+                    max_tip: Lamports::new(tip_cap),
+                },
+                accounts: &self.config.tip_accounts,
+            },
+            &mut rng,
+        ) {
+            Ok(a) => a,
+            Err(e) => return self.abandon(&work, &format!("bundle: {e}")),
+        };
+        let head = work.legs[0].intent.intent_id;
+        let planned = records::planned(
+            RouteId::JitoBundle,
+            last_valid,
+            &assembled.policy_ids,
+            json!({"mode": "live", "bundle": assembled.bundle_id.to_hex(), "legs": Self::intent_summary(&work)}),
+        );
+        if !self.journal_append(head, work.attempt, RecordKind::Planned, &planned) {
+            return self.abandon(&work, "journal");
+        }
+        let group: Vec<IntentId> = work.legs.iter().map(|l| l.intent.intent_id).collect();
+        let max_fee = work
+            .legs
+            .iter()
+            .map(|l| l.intent.fee_cap)
+            .max()
+            .unwrap_or(Lamports::ZERO)
+            .min(self.risk.limits().max_fee_per_tx);
+        let mut members = Vec::with_capacity(assembled.legs.len());
+        let start = Instant::now();
+        for (i, (leg, built)) in assembled.legs.iter().zip(&built_legs).enumerate() {
+            let tipped = assembled.tip.filter(|(index, _, _)| *index == i);
+            let approved = built.approved.clone();
+            let plan = ApprovedPlan {
+                intent_id: leg.intent_id,
+                attempt: work.attempt,
+                allowed_signers: vec![address],
+                program_allowlist: built.programs.clone(),
+                approved,
+                max_fee,
+                max_tip: tipped.map_or(Lamports::ZERO, |(_, _, amount)| amount),
+                tip_accounts: tipped
+                    .map(|(_, account, _)| vec![account])
+                    .unwrap_or_default(),
+                max_system_outflow: Lamports::new(
+                    built
+                        .max_system_outflow
+                        .get()
+                        .saturating_add(tipped.map_or(0, |(_, _, a)| a.get())),
+                ),
+            };
+            let signed = {
+                let journal = JournalView {
+                    journal: &self.journal,
+                    group: Some((head, group.clone())),
+                };
+                let signer = self.signer.as_mut().expect("checked by the live path");
+                signer.sign(
+                    &SignRequest {
+                        plan: &plan,
+                        draft: &leg.draft,
+                        format: self.format.as_ref(),
+                        slot,
+                        block_height: height,
+                        last_valid_block_height: last_valid,
+                    },
+                    &journal,
+                )
+            };
+            match signed {
+                Ok(s) => members.push(SignedMember {
+                    signature: s.signature(),
+                    bytes: s.bytes,
+                }),
+                Err(rejection) => {
+                    let rec =
+                        TerminalRecord::Rejected(format!("signer, bundle leg {i}: {rejection}"));
+                    self.journal_append(
+                        head,
+                        work.attempt,
+                        RecordKind::Terminal,
+                        &records::terminal(&rec),
+                    );
+                    return self.abandon(
+                        &work,
+                        &format!("signer refused bundle leg {i}: {rejection}"),
+                    );
+                }
+            }
+        }
+        self.metrics.record(Stage::Sign, elapsed(start));
+        if !self.journal_append(
+            head,
+            work.attempt,
+            RecordKind::Signed,
+            &records::signed(&members),
+        ) {
+            return self.abandon(&work, "journal");
+        }
+        let mut attempt = TrackedAttempt {
+            intent_id: head,
+            attempt: work.attempt,
+            members,
+            last_valid_block_height: last_valid,
+            route: RouteId::JitoBundle,
+            bundle_id: None,
+            sends: 0,
+            send_errors: 0,
+        };
+        let start = Instant::now();
+        let sent = attempt.submit(cluster.router());
+        self.metrics.record(Stage::Submit, elapsed(start));
+        let error = sent.as_ref().err().map(ToString::to_string);
+        if error.is_some() {
+            self.transport_errors.push_back(slot);
+            self.metrics.incr(Counter::TransportErrors);
+        }
+        self.journal_append(
+            head,
+            work.attempt,
+            RecordKind::Submitted,
+            &records::submitted(attempt.bundle_id.as_deref(), error.as_deref()),
+        );
+        self.wallets.started(wallet, (head, work.attempt));
+        self.note(
+            "info",
+            format!(
+                "bundle {} ({} legs, tip {tip}) submitted",
+                assembled.bundle_id.to_hex(),
+                work.legs.len()
+            ),
+        );
+        self.tracked.insert(
+            (head, work.attempt),
+            Tracked {
+                attempt,
+                work,
+                wallet,
+                submitted_slot: slot,
+                started: Instant::now(),
+                tip,
+                awaiting_tx_rounds: 0,
+                outcome: None,
+            },
+        );
+    }
+
     fn track(&mut self, slot: Slot, cluster: &dyn Cluster) {
         let keys: Vec<(IntentId, u32)> = self.tracked.keys().copied().collect();
         for key in keys {
@@ -1144,54 +1425,98 @@ impl<S: Syncer> Engine<S> {
         let mut delta = 0i8;
         let mut tip_paid = 0u64;
         if landed_slot.is_some() {
-            let signature = t.attempt.members[0].signature;
-            let tx = match cluster.transaction(&signature) {
-                Ok(Some(tx)) => tx,
-                Ok(None) | Err(_) => {
-                    t.awaiting_tx_rounds += 1;
-                    if t.awaiting_tx_rounds < 30 {
+            let signatures: Vec<Signature> =
+                t.attempt.members.iter().map(|m| m.signature).collect();
+            let mut txs = Vec::with_capacity(signatures.len());
+            for signature in &signatures {
+                match cluster.transaction(signature) {
+                    Ok(Some(tx)) => txs.push(tx),
+                    Ok(None) | Err(_) => {
+                        t.awaiting_tx_rounds += 1;
+                        if t.awaiting_tx_rounds < 30 {
+                            return;
+                        }
+                        let wallet = t.wallet;
+                        self.note(
+                            "critical",
+                            format!(
+                                "landed transaction {} unreadable; wallet isolated",
+                                tool_chain_tx::signature_to_base58(signature)
+                            ),
+                        );
+                        self.wallets.isolate(
+                            wallet,
+                            "landed transaction could not be read for settlement".into(),
+                        );
+                        self.risk.set_wallet_kill(wallet, KillState::Engaged);
                         return;
                     }
-                    let wallet = t.wallet;
-                    self.note(
-                        "critical",
-                        format!(
-                            "landed transaction {} unreadable; wallet isolated",
-                            tool_chain_tx::signature_to_base58(&signature)
-                        ),
-                    );
-                    self.wallets.isolate(
-                        wallet,
-                        "landed transaction could not be read for settlement".into(),
-                    );
-                    self.risk.set_wallet_kill(wallet, KillState::Engaged);
-                    return;
                 }
-            };
+            }
             let t = self.tracked.get(&key).expect("present");
             let address = self.addresses.get(&t.wallet).copied().unwrap_or_default();
-            match wallet_effects(&tx, &address, &self.config.tip_accounts) {
-                Ok(effects) => {
-                    spend = effects.fee + effects.tips;
-                    tip_paid = effects.tips;
-                    let legs: Vec<(Pubkey, Side, IntentId)> = t
-                        .work
-                        .legs
-                        .iter()
-                        .map(|l| (l.intent.base_mint, l.intent.side, l.intent.intent_id))
-                        .collect();
-                    let wallet = t.wallet;
-                    for (i, (mint, side, intent_id)) in legs.iter().enumerate() {
-                        // Costs and holdings once; trades per leg mint.
-                        let (r, d) = if i == 0 {
-                            self.live.apply_effects(wallet, *mint, *side, &effects)
-                        } else {
-                            let units = effects.tokens.get(mint).copied().unwrap_or(0);
-                            self.live
-                                .record_trade(wallet, *mint, *side, units, 0, effects.slot)
-                        };
-                        realized += r;
-                        delta += d;
+            let wallet = t.wallet;
+            let legs: Vec<(Pubkey, Side, IntentId)> = t
+                .work
+                .legs
+                .iter()
+                .map(|l| (l.intent.base_mint, l.intent.side, l.intent.intent_id))
+                .collect();
+            // A bundle carries one leg per transaction; a single transaction
+            // may carry several legs.
+            let per_member = txs.len() > 1 && txs.len() == legs.len();
+            for (i, tx) in txs.iter().enumerate() {
+                let effects = match wallet_effects(tx, &address, &self.config.tip_accounts) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        self.note(
+                            "critical",
+                            format!("ledger could not account for landed tx: {e}"),
+                        );
+                        self.wallets.isolate(wallet, format!("settlement: {e}"));
+                        self.risk.set_wallet_kill(wallet, KillState::Engaged);
+                        continue;
+                    }
+                };
+                spend += effects.fee + effects.tips;
+                tip_paid += effects.tips;
+                let covered: Vec<(Pubkey, Side, IntentId)> = if per_member {
+                    legs.get(i).copied().into_iter().collect()
+                } else {
+                    legs.clone()
+                };
+                let quote_delta = Amount::new(
+                    u64::try_from(effects.trade_sol_including_wsol().unsigned_abs())
+                        .unwrap_or(u64::MAX),
+                    9,
+                );
+                if let [(mint, side, _)] = covered.as_slice() {
+                    let (r, d) = self.live.apply_effects(wallet, *mint, *side, &effects);
+                    realized += r;
+                    delta += d;
+                } else {
+                    // Several legs in one transaction (atomic arbitrage): the
+                    // SOL result is realized now; a token residual is held at
+                    // zero cost, so a later sale realizes exactly its proceeds
+                    // and the total over both equals the chain's SOL flow.
+                    self.live.apply_holdings_and_costs(wallet, &effects);
+                    realized += effects.trade_sol_including_wsol();
+                    for (mint, units) in &effects.tokens {
+                        if *units > 0 && *mint != tool_ledger::WSOL_MINT {
+                            let (_, d) = self.live.record_trade(
+                                wallet,
+                                *mint,
+                                Side::Buy,
+                                *units,
+                                0,
+                                effects.slot,
+                            );
+                            delta += d;
+                        }
+                    }
+                }
+                if success {
+                    for (mint, _, intent_id) in &covered {
                         let units = effects.tokens.get(mint).copied().unwrap_or(0);
                         let fill = Fill {
                             intent_id: *intent_id,
@@ -1200,27 +1525,12 @@ impl<S: Syncer> Engine<S> {
                                 u64::try_from(units.unsigned_abs()).unwrap_or(u64::MAX),
                                 0,
                             ),
-                            quote_delta: Amount::new(
-                                u64::try_from(effects.trade_sol_including_wsol().unsigned_abs())
-                                    .unwrap_or(u64::MAX),
-                                9,
-                            ),
+                            quote_delta,
                         };
-                        if success {
-                            for s in &mut self.strategies {
-                                s.strategy.on_fill(&fill);
-                            }
+                        for s in &mut self.strategies {
+                            s.strategy.on_fill(&fill);
                         }
                     }
-                }
-                Err(e) => {
-                    let wallet = t.wallet;
-                    self.note(
-                        "critical",
-                        format!("ledger could not account for landed tx: {e}"),
-                    );
-                    self.wallets.isolate(wallet, format!("settlement: {e}"));
-                    self.risk.set_wallet_kill(wallet, KillState::Engaged);
                 }
             }
         }
@@ -1251,8 +1561,19 @@ impl<S: Syncer> Engine<S> {
         }
         self.analytics.record(AttemptRecord {
             strategy: t.work.legs[0].intent.strategy.0.clone(),
-            route: "rpc".into(),
-            policies: vec!["tiered-fee-v1".into(), "rpc-v1".into()],
+            route: match t.attempt.route {
+                RouteId::Rpc => "rpc".into(),
+                RouteId::JitoBundle => "jito-bundle".into(),
+            },
+            policies: if t.attempt.route == RouteId::JitoBundle {
+                vec![
+                    "tiered-fee-v1".into(),
+                    "tip-in-last-leg-v1".into(),
+                    "bundler-v1".into(),
+                ]
+            } else {
+                vec!["tiered-fee-v1".into(), "rpc-v1".into()]
+            },
             outcome: match outcome {
                 Outcome::LandedOk { .. } => AOutcome::LandedOk,
                 Outcome::LandedFailed { .. } => AOutcome::LandedFailed,

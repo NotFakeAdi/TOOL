@@ -126,6 +126,14 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
         )
     };
 
+    // Published tip accounts, when a block engine is configured; bundles
+    // are refused without them.
+    let tip_accounts = match cluster.as_ref().and_then(|c| c.jito.as_ref()) {
+        Some(jito) => jito
+            .tip_accounts()
+            .map_err(|e| RunError::Rpc(format!("block engine tip accounts: {e}")))?,
+        None => Vec::new(),
+    };
     // Ownership: this engine's partition, each wallet leased exclusively.
     let lease = FileLease::new(data_dir.join("leases"));
     let mut leases = Vec::new();
@@ -224,7 +232,7 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
                 },
                 execution_units: config.engine.execution_units,
             },
-            tip_accounts: Vec::new(),
+            tip_accounts,
             paper_balance: config.engine.paper_balance,
             reconcile_every_slots: config.engine.reconcile_every_slots,
             alert_thresholds: tool_alerts::Thresholds::default(),

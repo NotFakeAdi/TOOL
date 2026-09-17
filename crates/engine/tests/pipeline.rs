@@ -102,7 +102,7 @@ fn state() -> (MarketState, u64) {
     (s, slot)
 }
 
-fn sniper(mode: Mode) -> Sniper {
+fn sniper(mode: Mode, tip: u64) -> Sniper {
     Sniper::new(SniperConfig {
         id: StrategyId("sniper".into()),
         mode,
@@ -124,7 +124,7 @@ fn sniper(mode: Mode) -> Sniper {
         max_transfer_fee_bps: 0,
         slippage_bps: 500,
         fee_cap: Lamports::new(100_000),
-        tip_cap: Lamports::ZERO,
+        tip_cap: Lamports::new(tip),
         cooldown_slots: 0,
         max_event_age_slots: 10,
         max_stream_lag_slots: 5,
@@ -165,6 +165,17 @@ fn engine(
     signer: Option<LocalSigner>,
     wallet: Pubkey,
 ) -> (Engine<FileSyncer>, u64) {
+    engine_with(dir, mode, allow_live, signer, wallet, 0)
+}
+
+fn engine_with(
+    dir: &Path,
+    mode: Mode,
+    allow_live: bool,
+    signer: Option<LocalSigner>,
+    wallet: Pubkey,
+    tip: u64,
+) -> (Engine<FileSyncer>, u64) {
     let (state, slot) = state();
     let parts = EngineParts {
         config: EngineConfig {
@@ -179,7 +190,7 @@ fn engine(
                 },
                 execution_units: 200_000,
             },
-            tip_accounts: vec![],
+            tip_accounts: (100..108).map(|b| Pubkey::new([b; 32])).collect(),
             paper_balance: 1_000_000_000,
             reconcile_every_slots: 1_000_000,
             alert_thresholds: tool_alerts::Thresholds::default(),
@@ -188,7 +199,7 @@ fn engine(
         },
         state,
         strategies: vec![StrategySlot {
-            strategy: Box::new(sniper(mode)),
+            strategy: Box::new(sniper(mode, tip)),
             configured: mode,
         }],
         limits: RiskLimits::canary(),
@@ -264,6 +275,7 @@ fn paper_round_trip_on_recorded_curve_state() {
 struct Scripted {
     height: Cell<u64>,
     sent: RefCell<Vec<Vec<u8>>>,
+    routes: RefCell<Vec<RouteId>>,
 }
 
 impl ChainView for Scripted {
@@ -277,7 +289,7 @@ impl ChainView for Scripted {
 
 impl Router for Scripted {
     fn submit(&self, route: RouteId, members: &[SignedMember]) -> Result<Option<String>, RpcError> {
-        assert_eq!(route, RouteId::Rpc);
+        self.routes.borrow_mut().push(route);
         for m in members {
             self.sent.borrow_mut().push(m.bytes.clone());
         }
@@ -337,6 +349,7 @@ fn live_path_journals_before_sending_rebroadcasts_identical_bytes_and_resigns_on
     let cluster = Scripted {
         height: Cell::new(1_000),
         sent: RefCell::new(Vec::new()),
+        routes: RefCell::new(Vec::new()),
     };
 
     // Not armed: refused before anything is journaled.
@@ -511,4 +524,66 @@ fn commands_lower_but_never_raise() {
     let audit = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
     assert_eq!(audit.lines().count(), 7);
     assert!(audit.contains("\"actor\":\"op\""));
+}
+
+#[test]
+fn a_tipped_trade_goes_to_the_block_engine_with_its_tip_in_the_signed_transaction() {
+    let key = SigningKey::from_seed(&[42; 32]);
+    let wallet = key.pubkey();
+    let cluster = Scripted {
+        height: Cell::new(1_000),
+        sent: RefCell::new(Vec::new()),
+        routes: RefCell::new(Vec::new()),
+    };
+    let dir = temp("bundle");
+    let (mut e, slot) = engine_with(&dir, Mode::Live, true, Some(signer()), wallet, 5_000);
+    LiveGate::new(true, ClusterId::Devnet, dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    e.open_live_wallet(WalletId(1), &cluster).unwrap();
+    e.on_market_event(&launch(slot));
+    e.tick(Slot(slot + 1), Some(&cluster));
+    assert_eq!(
+        cluster.routes.borrow().as_slice(),
+        &[RouteId::JitoBundle],
+        "{:?}",
+        e.status().log
+    );
+    let sent = cluster.sent.borrow();
+    let tx = tool_chain_tx::wire::decode(&sent[0]).unwrap();
+    assert!(tool_signer::verify(
+        &wallet,
+        &tool_chain_tx::wire::message_bytes(&tx).unwrap(),
+        &tx.signatures[0]
+    ));
+    // The tip is a system transfer to one of the published tip accounts.
+    let tip_accounts: Vec<Pubkey> = (100..108).map(|b| Pubkey::new([b; 32])).collect();
+    let tip = tx.instructions.iter().find_map(|ix| {
+        let program = tx.static_keys[usize::from(ix.program_id_index)];
+        let accounts = ix
+            .accounts
+            .iter()
+            .map(|i| tool_types::tx::AccountMeta::readonly(tx.static_keys[usize::from(*i)]))
+            .collect();
+        tool_types::programs::decode_system_transfer(&tool_types::tx::Instruction {
+            program_id: program,
+            accounts,
+            data: ix.data.clone(),
+        })
+        .filter(|(_, to, _)| tip_accounts.contains(to))
+    });
+    assert_eq!(
+        tip.map(|(from, _, lamports)| (from, lamports)),
+        Some((wallet, 5_000))
+    );
+    let recovery = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
+    let planned: Value = serde_json::from_slice(&recovery.records[0].payload).unwrap();
+    assert_eq!(planned["route"], "jito_bundle");
+    assert!(
+        planned["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "bundler-v1")
+    );
 }
