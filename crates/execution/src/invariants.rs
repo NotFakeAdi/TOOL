@@ -106,8 +106,13 @@ fn check_write_conflicts(plan: &BundlePlan) -> Result<(), InvariantViolation> {
     for member in &plan.members {
         let mut this_tx: BTreeSet<Pubkey> = BTreeSet::new();
         for instruction in &member.message.instructions {
-            for account in &instruction.writable {
-                this_tx.insert(*account);
+            for meta in instruction
+                .instruction
+                .accounts
+                .iter()
+                .filter(|m| m.is_writable)
+            {
+                this_tx.insert(meta.pubkey);
             }
         }
         for account in this_tx {
@@ -178,10 +183,14 @@ mod tests {
 
     fn member(size: usize, writes: &[u8]) -> PendingAttempt {
         let instruction = InstructionDraft {
-            program: key(0),
-            writable: writes.iter().map(|b| key(*b)).collect(),
-            readonly: Vec::new(),
-            data: Vec::new(),
+            instruction: tool_types::tx::Instruction {
+                program_id: key(0),
+                accounts: writes
+                    .iter()
+                    .map(|b| tool_types::tx::AccountMeta::writable(key(*b)))
+                    .collect(),
+                data: Vec::new(),
+            },
             lamports: None,
             tag: InstructionTag::Trade,
         };
@@ -189,7 +198,7 @@ mod tests {
             intent_id: IntentId::derive(&StrategyId("s".to_owned()), b"t", 0, 0),
             message: MessageDraft {
                 instructions: vec![instruction],
-                ..MessageDraft::default()
+                ..MessageDraft::new(key(200), [0; 32])
             },
             atomic_required: true,
             size_bytes: size,
@@ -311,7 +320,10 @@ mod tests {
     #[test]
     fn a_tip_account_behind_a_lookup_table_is_rejected() {
         let mut attempt = member(100, &[1]);
-        attempt.message.lookup_table_accounts = vec![key(9)];
+        attempt.message.lookup_tables = vec![tool_txfmt::LookupTable {
+            key: key(8),
+            addresses: vec![key(9)],
+        }];
         let plan = plan_of(vec![attempt]);
         let decision = TipDecision {
             amount: Lamports::new(5_000),

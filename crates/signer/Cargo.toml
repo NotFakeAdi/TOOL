@@ -13,4 +13,12 @@ tool-types.workspace = true
 tool-errors.workspace = true
 tool-txfmt.workspace = true
 blake3.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tool-chain-tx.workspace = true

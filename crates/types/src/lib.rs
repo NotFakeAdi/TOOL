@@ -11,6 +11,7 @@ pub mod clock;
 pub mod event;
 pub mod ids;
 pub mod intent;
+pub mod tx;
 
 pub use amount::{Amount, AmountError, Lamports};
 pub use certainty::Certainty;

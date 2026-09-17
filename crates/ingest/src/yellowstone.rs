@@ -331,6 +331,10 @@ pub fn normalize(update: SubscribeUpdate, certainty: Certainty) -> Result<Decode
                 account_keys,
                 instruction_count,
                 certainty,
+                transaction: Some(Arc::new(crate::chain::chain_transaction(
+                    transaction.slot,
+                    &info,
+                )?)),
             })))
         }
         UpdateOneof::Slot(slot) => Ok(Decoded::Event(IngestEvent::Slot {
@@ -718,19 +722,36 @@ mod tests {
                     transaction: Some(Transaction {
                         signatures: vec![vec![signature; 64]],
                         message: Some(Message {
+                            header: Some(
+                                yellowstone_grpc_proto::solana::storage::confirmed_block::MessageHeader {
+                                    num_required_signatures: 1,
+                                    num_readonly_signed_accounts: 0,
+                                    num_readonly_unsigned_accounts: 1,
+                                },
+                            ),
                             account_keys: vec![vec![10; 32], vec![20; 32]],
-                            instructions: vec![Default::default(), Default::default()],
+                            recent_blockhash: vec![3; 32],
+                            instructions: vec![
+                                yellowstone_grpc_proto::solana::storage::confirmed_block::CompiledInstruction {
+                                    program_id_index: 1,
+                                    ..Default::default()
+                                };
+                                2
+                            ],
                             ..Message::default()
                         }),
                     }),
                     meta: Some(TransactionStatusMeta {
                         err: if failed {
                             Some(yellowstone_grpc_proto::solana::storage::confirmed_block::TransactionError {
-                                err: vec![1],
+                                // bincode `TransactionError::AccountInUse`
+                                err: vec![0, 0, 0, 0],
                             })
                         } else {
                             None
                         },
+                        pre_balances: vec![0, 0],
+                        post_balances: vec![0, 0],
                         ..TransactionStatusMeta::default()
                     }),
                     index: 7,
@@ -1001,6 +1022,7 @@ mod tests {
             account_keys: vec![],
             instruction_count: 0,
             certainty: Certainty::Processed,
+            transaction: None,
         });
         assert!(dedup.admit(&first));
         assert!(!dedup.admit(&first), "the same delivery must be suppressed");

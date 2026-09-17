@@ -20,6 +20,7 @@
 //! for recordings that carry already-decoded events, which is what strategy
 //! tests replay.
 
+pub mod chain;
 pub mod fanout;
 pub mod record;
 pub mod replay;
@@ -204,6 +205,9 @@ pub struct TransactionView {
     pub instruction_count: usize,
     /// How certain this delivery is.
     pub certainty: Certainty,
+    /// The full normalized transaction, when the source delivers one.
+    /// Thin sources leave it `None`; adapters need it to decode anything.
+    pub transaction: Option<Arc<tool_chain_tx::ChainTransaction>>,
 }
 
 /// Anything a source can deliver.
@@ -434,6 +438,7 @@ mod tests {
             account_keys: vec![Pubkey::default()],
             instruction_count: 1,
             certainty,
+            transaction: None,
         }
     }
 

@@ -50,6 +50,9 @@ pub enum RecordError {
     /// A hex field contained a non-hex character.
     #[error("invalid hex character '{0}'")]
     BadHexChar(char),
+    /// A full transaction could not be rendered or converted back.
+    #[error("full transaction: {0}")]
+    Transaction(#[from] tool_chain_tx::ChainTxError),
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -142,6 +145,9 @@ enum WireEvent {
         account_keys: Vec<String>,
         instruction_count: usize,
         certainty: WireCertainty,
+        /// The full transaction in `getTransaction` shape, when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full: Option<serde_json::Value>,
     },
     Slot {
         slot: u64,
@@ -154,9 +160,9 @@ enum WireEvent {
 }
 
 impl WireEvent {
-    fn encode(event: &IngestEvent) -> Option<Self> {
+    fn encode(event: &IngestEvent) -> Result<Option<Self>, RecordError> {
         match event {
-            IngestEvent::Account(update) => Some(Self::Account {
+            IngestEvent::Account(update) => Ok(Some(Self::Account {
                 pubkey: to_hex(update.pubkey.as_bytes()),
                 owner: to_hex(update.owner.as_bytes()),
                 lamports: update.lamports,
@@ -165,8 +171,8 @@ impl WireEvent {
                 write_version: update.write_version,
                 executable: update.executable,
                 certainty: update.certainty.into(),
-            }),
-            IngestEvent::Transaction(view) => Some(Self::Transaction {
+            })),
+            IngestEvent::Transaction(view) => Ok(Some(Self::Transaction {
                 signature: to_hex(view.signature.as_bytes()),
                 slot: view.slot.0,
                 index: view.index,
@@ -179,19 +185,24 @@ impl WireEvent {
                     .collect(),
                 instruction_count: view.instruction_count,
                 certainty: view.certainty.into(),
-            }),
-            IngestEvent::Slot { slot } => Some(Self::Slot { slot: slot.0 }),
+                full: view
+                    .transaction
+                    .as_deref()
+                    .map(tool_chain_tx::rpc::to_get_transaction)
+                    .transpose()?,
+            })),
+            IngestEvent::Slot { slot } => Ok(Some(Self::Slot { slot: slot.0 })),
             IngestEvent::BlockMeta {
                 slot,
                 block_height,
                 blockhash,
-            } => Some(Self::BlockMeta {
+            } => Ok(Some(Self::BlockMeta {
                 slot: slot.0,
                 block_height: *block_height,
                 blockhash: to_hex(blockhash),
-            }),
+            })),
             // Decoded market events are adapter output, not source output.
-            IngestEvent::Market(_) => None,
+            IngestEvent::Market(_) => Ok(None),
         }
     }
 
@@ -225,7 +236,20 @@ impl WireEvent {
                 account_keys,
                 instruction_count,
                 certainty,
+                full,
             } => {
+                let signature_hex = signature.clone();
+                let transaction = full
+                    .map(|doc| {
+                        let sig = Signature::new(fixed::<64>(&signature_hex)?);
+                        tool_chain_tx::rpc::from_get_transaction(
+                            &tool_chain_tx::signature_to_base58(&sig),
+                            &doc,
+                        )
+                        .map(Arc::new)
+                        .map_err(RecordError::from)
+                    })
+                    .transpose()?;
                 let mut keys = Vec::with_capacity(account_keys.len());
                 for key in &account_keys {
                     keys.push(Pubkey::new(fixed::<32>(key)?));
@@ -239,6 +263,7 @@ impl WireEvent {
                     account_keys: keys,
                     instruction_count,
                     certainty: certainty.into(),
+                    transaction,
                 }))
             }
             Self::Slot { slot } => Ok(IngestEvent::Slot { slot: Slot(slot) }),
@@ -293,7 +318,7 @@ impl Recorder {
     /// # Errors
     /// [`RecordError`] if serialization or writing fails.
     pub fn push(&mut self, event: &IngestEvent) -> Result<(), RecordError> {
-        let Some(wire) = WireEvent::encode(event) else {
+        let Some(wire) = WireEvent::encode(event)? else {
             self.skipped += 1;
             return Ok(());
         };
@@ -416,6 +441,7 @@ mod tests {
             account_keys: vec![Pubkey::new([1; 32]), Pubkey::new([2; 32])],
             instruction_count: 3,
             certainty: Certainty::Processed,
+            transaction: None,
         })
     }
 

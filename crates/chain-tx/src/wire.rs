@@ -35,6 +35,9 @@ pub enum WireError {
     /// Bytes remained after the transaction.
     #[error("{0} trailing bytes after the transaction")]
     TrailingBytes(usize),
+    /// A count or length does not fit the field its format provides.
+    #[error("{0} is too large for its field")]
+    TooLarge(&'static str),
     /// A v1 config mask with bits this decoder does not know.
     #[error("v1 config mask 0x{0:08x} has unknown or malformed bits")]
     BadConfigMask(u32),
@@ -417,10 +420,159 @@ fn decode_v1(bytes: &[u8]) -> Result<WireTransaction, WireError> {
     })
 }
 
+fn push_shortvec(out: &mut Vec<u8>, len: usize, what: &'static str) -> Result<(), WireError> {
+    let mut value = u16::try_from(len).map_err(|_| WireError::TooLarge(what))?;
+    loop {
+        let byte = u8::try_from(value & 0x7f).unwrap_or(0);
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return Ok(());
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn small(len: usize, what: &'static str) -> Result<u8, WireError> {
+    u8::try_from(len).map_err(|_| WireError::TooLarge(what))
+}
+
+fn push_header(out: &mut Vec<u8>, header: &MessageHeader) {
+    out.extend_from_slice(&[
+        header.num_required_signatures,
+        header.num_readonly_signed,
+        header.num_readonly_unsigned,
+    ]);
+}
+
+/// The bytes a signature commits to: the message without its signatures.
+///
+/// Legacy and v0 messages follow the signatures; v1 messages precede them.
+/// Building and verifying share this one definition of what gets signed.
+///
+/// # Errors
+/// [`WireError::TooLarge`] when a count does not fit its field, or
+/// [`WireError::BadConfigMask`] for an invalid v1 configuration.
+pub fn message_bytes(tx: &WireTransaction) -> Result<Vec<u8>, WireError> {
+    let mut out = Vec::with_capacity(512);
+    match tx.version {
+        MessageVersion::Legacy | MessageVersion::V0 => {
+            if tx.version == MessageVersion::V0 {
+                out.push(VERSION_PREFIX);
+            } else if !tx.lookups.is_empty() {
+                return Err(WireError::TooLarge("lookups on a legacy message"));
+            }
+            push_header(&mut out, &tx.header);
+            push_shortvec(&mut out, tx.static_keys.len(), "account keys")?;
+            for key in &tx.static_keys {
+                out.extend_from_slice(key.as_bytes());
+            }
+            out.extend_from_slice(&tx.recent_blockhash);
+            push_shortvec(&mut out, tx.instructions.len(), "instructions")?;
+            for ix in &tx.instructions {
+                out.push(ix.program_id_index);
+                push_shortvec(&mut out, ix.accounts.len(), "instruction accounts")?;
+                out.extend_from_slice(&ix.accounts);
+                push_shortvec(&mut out, ix.data.len(), "instruction data")?;
+                out.extend_from_slice(&ix.data);
+            }
+            if tx.version == MessageVersion::V0 {
+                push_shortvec(&mut out, tx.lookups.len(), "lookups")?;
+                for lookup in &tx.lookups {
+                    out.extend_from_slice(lookup.table.as_bytes());
+                    push_shortvec(&mut out, lookup.writable_indexes.len(), "lookup writable")?;
+                    out.extend_from_slice(&lookup.writable_indexes);
+                    push_shortvec(&mut out, lookup.readonly_indexes.len(), "lookup readonly")?;
+                    out.extend_from_slice(&lookup.readonly_indexes);
+                }
+            }
+        }
+        MessageVersion::V1 => {
+            if !tx.lookups.is_empty() {
+                return Err(WireError::TooLarge("lookups on a v1 message"));
+            }
+            let (mask, values): (u32, &[u8]) = tx
+                .v1_config
+                .as_ref()
+                .map_or((0, &[][..]), |c| (c.mask, c.values.as_slice()));
+            if V1Config::values_len(mask)? != values.len() {
+                return Err(WireError::BadConfigMask(mask));
+            }
+            out.push(VERSION_PREFIX | 1);
+            push_header(&mut out, &tx.header);
+            out.extend_from_slice(&mask.to_le_bytes());
+            out.extend_from_slice(&tx.recent_blockhash);
+            out.push(small(tx.instructions.len(), "v1 instructions")?);
+            out.push(small(tx.static_keys.len(), "v1 addresses")?);
+            for key in &tx.static_keys {
+                out.extend_from_slice(key.as_bytes());
+            }
+            out.extend_from_slice(values);
+            for ix in &tx.instructions {
+                out.push(ix.program_id_index);
+                out.push(small(ix.accounts.len(), "v1 instruction accounts")?);
+                let data_len = u16::try_from(ix.data.len())
+                    .map_err(|_| WireError::TooLarge("v1 instruction data"))?;
+                out.extend_from_slice(&data_len.to_le_bytes());
+            }
+            for ix in &tx.instructions {
+                out.extend_from_slice(&ix.accounts);
+                out.extend_from_slice(&ix.data);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Encode a transaction to its wire bytes: the inverse of [`decode`].
+///
+/// # Errors
+/// As [`message_bytes`], and [`WireError::TooLarge`] when the number of
+/// signatures differs from the header's.
+pub fn encode(tx: &WireTransaction) -> Result<Vec<u8>, WireError> {
+    if tx.signatures.len() != usize::from(tx.header.num_required_signatures) {
+        return Err(WireError::TooLarge(
+            "signature count differs from the header",
+        ));
+    }
+    let message = message_bytes(tx)?;
+    let mut out = Vec::with_capacity(message.len() + 3 + 64 * tx.signatures.len());
+    if tx.version == MessageVersion::V1 {
+        out.extend_from_slice(&message);
+        for signature in &tx.signatures {
+            out.extend_from_slice(signature.as_bytes());
+        }
+    } else {
+        push_shortvec(&mut out, tx.signatures.len(), "signatures")?;
+        for signature in &tx.signatures {
+            out.extend_from_slice(signature.as_bytes());
+        }
+        out.extend_from_slice(&message);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn encoding_inverts_decoding_on_the_hand_built_layouts() {
+        for bytes in [legacy_bytes(), v1_bytes()] {
+            assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(), bytes);
+        }
+    }
+
+    proptest! {
+        /// Anything the decoder accepts, the encoder reproduces exactly.
+        #[test]
+        fn accepted_bytes_re_encode_identically(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
+            if let Ok(tx) = decode(&bytes) {
+                prop_assert_eq!(encode(&tx).unwrap(), bytes);
+            }
+        }
+    }
 
     fn legacy_bytes() -> Vec<u8> {
         let mut out = vec![1u8];

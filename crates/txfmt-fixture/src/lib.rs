@@ -1,24 +1,25 @@
-//! A second transaction format, implemented outside the core crates.
+//! A transaction format implemented outside the core crates.
 //!
 //! This crate is the **acceptance evidence for ADR-027**: it adds a format
-//! whose fees are a message-level lamport amount — the shape Solana documents
-//! for a future message version — and the tests show that the fee policy and
-//! the signer work with it unchanged.
+//! whose fee is a message-level lamport amount, and the tests show that the
+//! shipping fee policy and the signer work with it unchanged.
 //!
 //! If adding a format ever required editing `tool-strategy`, `tool-risk`,
 //! `tool-signer` or `tool-execution`, the abstraction has leaked and these
 //! tests are where that shows up.
 //!
-//! Test-only: `cargo xtask check-deps` fails the build if any shipping crate
+//! Test-only: `cargo xtask check` fails the build if any shipping crate
 //! depends on it.
 
-use tool_txfmt::{FeeEncoding, FeeError, FormatId, MessageDraft, TransactionFormat};
+use tool_txfmt::{
+    CompileError, Compiled, FeeEncoding, FeeError, FormatId, MessageDraft, TransactionFormat,
+    V1Format,
+};
 use tool_types::Lamports;
 
-/// Base fee per signature for this fixture format.
-const BASE_FEE_PER_SIGNATURE: u64 = 5_000;
-
-/// A format that carries its fee as an absolute lamport amount in the message.
+/// A format that carries its fee as an absolute lamport amount in the
+/// message. It reuses the v1 wire layout, but is its own format as far as the
+/// rest of the workspace can tell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MessageLevelFeeFormat;
 
@@ -31,20 +32,13 @@ impl TransactionFormat for MessageLevelFeeFormat {
         matches!(encoding, FeeEncoding::MessageLevelFee { .. })
     }
 
-    fn base_fee(&self, signatures: u32) -> Lamports {
-        Lamports::new(u64::from(signatures).saturating_mul(BASE_FEE_PER_SIGNATURE))
-    }
-
     fn encode_fee(
         &self,
         priority_budget: Lamports,
         _measured_cu: Option<u32>,
     ) -> Result<FeeEncoding, FeeError> {
-        // No compute-unit arithmetic: the budget *is* the fee field. This is
-        // the whole reason fee amounts cross module boundaries in lamports.
-        Ok(FeeEncoding::MessageLevelFee {
-            max_fee_lamports: priority_budget.get(),
-        })
+        // The budget is the fee field; the rest of the encoding is v1's.
+        V1Format.encode_fee(priority_budget, _measured_cu)
     }
 
     fn fee_of_encoding(
@@ -53,15 +47,17 @@ impl TransactionFormat for MessageLevelFeeFormat {
         signatures: u32,
     ) -> Result<Lamports, FeeError> {
         match encoding {
-            FeeEncoding::MessageLevelFee { max_fee_lamports } => {
-                let base = self.base_fee(signatures).get();
-                base.checked_add(*max_fee_lamports)
-                    .map(Lamports::new)
-                    .ok_or(FeeError::Overflow)
-            }
+            FeeEncoding::MessageLevelFee {
+                priority_fee_lamports,
+                ..
+            } => self
+                .base_fee(signatures)
+                .get()
+                .checked_add(*priority_fee_lamports)
+                .map(Lamports::new)
+                .ok_or(FeeError::Overflow),
             // An encoding this format does not understand is refused, not
-            // guessed at. `FeeEncoding` is non-exhaustive precisely so that a
-            // future variant cannot be silently mishandled here.
+            // guessed at. `FeeEncoding` is non-exhaustive for this reason.
             _ => Err(FeeError::UnsupportedEncoding { format: self.id() }),
         }
     }
@@ -70,10 +66,12 @@ impl TransactionFormat for MessageLevelFeeFormat {
         if !self.supports(&encoding) {
             return Err(FeeError::UnsupportedEncoding { format: self.id() });
         }
-        // No scaffolding instruction is added: that difference between formats
-        // is exactly what the abstraction hides.
         message.fee = Some(encoding);
         Ok(())
+    }
+
+    fn compile(&self, message: &MessageDraft) -> Result<Compiled, CompileError> {
+        V1Format.compile(message)
     }
 }
 
@@ -81,33 +79,99 @@ impl TransactionFormat for MessageLevelFeeFormat {
 mod tests {
     use super::*;
     use tool_fees::{Congestion, FeeCtx, FeeIntent, FeePolicy, TieredFeePolicy, Urgency};
-    use tool_signer::{ApprovedPlan, InstructionFingerprint, JournalCheck, SignerPolicy};
+    use tool_signer::{
+        ApprovedPlan, InstructionFingerprint, JournalCheck, LocalSigner, PolicyRejection,
+        RateLimit, SignRequest, SignedTransaction, SigningKey,
+    };
     use tool_txfmt::{InstructionDraft, InstructionTag};
-    use tool_types::{IntentId, Pubkey, StrategyId};
+    use tool_types::tx::{AccountMeta, Instruction};
+    use tool_types::{IntentId, Pubkey, Slot, StrategyId};
 
     struct Journaled;
     impl JournalCheck for Journaled {
-        fn is_journaled(&self, _intent_id: &IntentId) -> bool {
+        fn is_journaled(&self, _: &IntentId, _: u32) -> bool {
             true
         }
     }
 
+    fn key() -> SigningKey {
+        SigningKey::from_seed(&[1; 32])
+    }
+
     fn trade() -> InstructionDraft {
         InstructionDraft {
-            program: Pubkey::new([10; 32]),
-            writable: vec![Pubkey::new([20; 32])],
-            readonly: vec![],
-            data: vec![1, 2, 3],
+            instruction: Instruction {
+                program_id: Pubkey::new([10; 32]),
+                accounts: vec![
+                    AccountMeta {
+                        pubkey: key().pubkey(),
+                        is_signer: true,
+                        is_writable: true,
+                    },
+                    AccountMeta::writable(Pubkey::new([20; 32])),
+                ],
+                data: vec![1, 2, 3],
+            },
             lamports: None,
             tag: InstructionTag::Trade,
         }
     }
 
+    fn plan(max_fee: u64) -> ApprovedPlan {
+        ApprovedPlan {
+            intent_id: IntentId::derive(&StrategyId("s".to_owned()), b"t", 0, 0),
+            attempt: 0,
+            allowed_signers: vec![key().pubkey()],
+            program_allowlist: vec![Pubkey::new([10; 32])],
+            approved: vec![InstructionFingerprint::of(&trade())],
+            max_fee: Lamports::new(max_fee),
+            max_tip: Lamports::new(0),
+            tip_accounts: vec![],
+            max_system_outflow: Lamports::new(0),
+        }
+    }
+
+    fn message(priority: u64) -> MessageDraft {
+        let mut message = MessageDraft::new(key().pubkey(), [7; 32]);
+        message.instructions.push(trade());
+        MessageLevelFeeFormat
+            .apply_fee(
+                &mut message,
+                MessageLevelFeeFormat
+                    .encode_fee(Lamports::new(priority), None)
+                    .unwrap(),
+            )
+            .unwrap();
+        message
+    }
+
+    fn sign(
+        plan: &ApprovedPlan,
+        message: &MessageDraft,
+    ) -> Result<SignedTransaction, PolicyRejection> {
+        LocalSigner::new(
+            vec![key()],
+            RateLimit {
+                max_signatures: 10,
+                window_slots: 10,
+            },
+            None,
+        )
+        .sign(
+            &SignRequest {
+                plan,
+                draft: message,
+                format: &MessageLevelFeeFormat,
+                slot: Slot(1),
+                block_height: 1,
+                last_valid_block_height: 150,
+            },
+            &Journaled,
+        )
+    }
+
     #[test]
     fn the_unchanged_fee_policy_plans_for_this_new_format() {
-        // The policy under test is the shipping one from tool-fees. It was not
-        // modified to know about this format.
-        let policy = TieredFeePolicy::default();
         let ctx = FeeCtx {
             format: &MessageLevelFeeFormat,
             congestion: Congestion {
@@ -120,8 +184,7 @@ mod tests {
             measured_cu: None,
             signatures: 1,
         };
-
-        let plan = policy
+        let plan = TieredFeePolicy::default()
             .plan(&intent, &ctx)
             .expect("the policy must work with any format");
         assert!(
@@ -139,7 +202,6 @@ mod tests {
 
     #[test]
     fn the_cap_still_binds_under_the_new_format() {
-        let policy = TieredFeePolicy::default();
         let ctx = FeeCtx {
             format: &MessageLevelFeeFormat,
             congestion: Congestion {
@@ -152,7 +214,7 @@ mod tests {
             measured_cu: None,
             signatures: 1,
         };
-        let plan = policy.plan(&intent, &ctx).unwrap();
+        let plan = TieredFeePolicy::default().plan(&intent, &ctx).unwrap();
         assert!(
             plan.expected_fee.get() <= 30_000,
             "cap must hold: {}",
@@ -161,74 +223,19 @@ mod tests {
     }
 
     #[test]
-    fn the_unchanged_signer_revalidates_a_message_in_this_format() {
-        // The signer bounds the fee by asking the format, so it needs no
-        // knowledge of how the fee is expressed.
-        let format = MessageLevelFeeFormat;
-        let mut message = MessageDraft {
-            signers: vec![Pubkey::new([1; 32])],
-            instructions: vec![trade()],
-            lookup_table_accounts: vec![],
-            fee: None,
-        };
-        format
-            .apply_fee(
-                &mut message,
-                FeeEncoding::MessageLevelFee {
-                    max_fee_lamports: 20_000,
-                },
-            )
-            .unwrap();
-
-        let plan = ApprovedPlan {
-            intent_id: IntentId::derive(&StrategyId("s".to_owned()), b"t", 0, 0),
-            allowed_signers: vec![Pubkey::new([1; 32])],
-            program_allowlist: vec![Pubkey::new([10; 32])],
-            approved: vec![InstructionFingerprint::of(&trade())],
-            max_fee: Lamports::new(30_000),
-            max_tip: Lamports::new(0),
-            tip_accounts: vec![],
-        };
-
-        let policy = SignerPolicy::new();
-        assert!(
-            policy
-                .revalidate(&plan, &message, &format, &Journaled)
-                .is_ok(),
-            "the signer must work with a format it has never heard of"
-        );
+    fn the_unchanged_signer_signs_a_message_in_this_format() {
+        let signed = sign(&plan(30_000), &message(20_000))
+            .expect("the signer must work with a format it has never heard of");
+        assert!(tool_signer::verify(
+            &key().pubkey(),
+            &signed.compiled.message,
+            &signed.signature()
+        ));
     }
 
     #[test]
     fn the_signer_still_enforces_the_cap_under_the_new_format() {
-        let format = MessageLevelFeeFormat;
-        let mut message = MessageDraft {
-            signers: vec![Pubkey::new([1; 32])],
-            instructions: vec![trade()],
-            lookup_table_accounts: vec![],
-            fee: None,
-        };
-        format
-            .apply_fee(
-                &mut message,
-                FeeEncoding::MessageLevelFee {
-                    max_fee_lamports: 500_000,
-                },
-            )
-            .unwrap();
-
-        let plan = ApprovedPlan {
-            intent_id: IntentId::derive(&StrategyId("s".to_owned()), b"t", 0, 0),
-            allowed_signers: vec![Pubkey::new([1; 32])],
-            program_allowlist: vec![Pubkey::new([10; 32])],
-            approved: vec![InstructionFingerprint::of(&trade())],
-            max_fee: Lamports::new(30_000),
-            max_tip: Lamports::new(0),
-            tip_accounts: vec![],
-        };
-
-        let err = SignerPolicy::new()
-            .revalidate(&plan, &message, &format, &Journaled)
+        let err = sign(&plan(30_000), &message(500_000))
             .expect_err("fee above cap must be refused regardless of format");
         assert!(err.to_string().contains("exceeds cap"), "got {err}");
     }
@@ -237,11 +244,8 @@ mod tests {
     fn each_format_refuses_the_other_format_encoding() {
         let fixture = MessageLevelFeeFormat;
         let v0 = tool_txfmt::V0Format;
-        // Each encoding is produced by its own format, so this test never
-        // spells out another format's internals.
         let compute_budget = v0.encode_fee(Lamports::new(1_000), None).unwrap();
         let message_level = fixture.encode_fee(Lamports::new(1_000), None).unwrap();
-
         assert!(!fixture.supports(&compute_budget));
         assert!(!v0.supports(&message_level));
         assert!(fixture.fee_of_encoding(&compute_budget, 1).is_err());

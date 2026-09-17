@@ -293,7 +293,7 @@ mod tests {
     fn attempt(atomic: bool, size: usize) -> PendingAttempt {
         PendingAttempt {
             intent_id: IntentId::derive(&StrategyId("s".to_owned()), b"t", 0, 0),
-            message: MessageDraft::default(),
+            message: MessageDraft::new(Pubkey::new([200; 32]), [0; 32]),
             atomic_required: atomic,
             size_bytes: size,
         }

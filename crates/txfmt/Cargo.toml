@@ -10,8 +10,10 @@ workspace = true
 
 [dependencies]
 tool-types.workspace = true
+tool-chain-tx.workspace = true
 tool-errors.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 proptest.workspace = true

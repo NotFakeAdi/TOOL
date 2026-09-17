@@ -243,6 +243,112 @@ pub fn from_get_transaction(
     ChainTransaction::assemble(signature, slot, block_time, decoded, meta)
 }
 
+/// Text that was stored from a JSON value goes back as that value; a bare
+/// name goes back as a string.
+fn name_or_json(text: &str) -> Value {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::String(text.to_owned()))
+}
+
+fn render_failure(failure: Option<&TransactionFailure>) -> Value {
+    match failure {
+        None => Value::Null,
+        Some(TransactionFailure::Instruction { index, error }) => {
+            let error = match error {
+                InstructionFailure::Custom(code) => serde_json::json!({ "Custom": code }),
+                InstructionFailure::Runtime(name) => name_or_json(name),
+            };
+            serde_json::json!({ "InstructionError": [index, error] })
+        }
+        Some(TransactionFailure::Transaction(name)) => name_or_json(name),
+    }
+}
+
+fn render_token_balances(balances: &[TokenBalance]) -> Value {
+    Value::Array(
+        balances
+            .iter()
+            .map(|b| {
+                let mut v = serde_json::json!({
+                    "accountIndex": b.account_index,
+                    "mint": crate::pubkey_to_base58(&b.mint),
+                    "uiTokenAmount": { "amount": b.amount.to_string(), "decimals": b.decimals },
+                });
+                if let Some(owner) = b.owner {
+                    v["owner"] = Value::String(crate::pubkey_to_base58(&owner));
+                }
+                if let Some(program) = b.program_id {
+                    v["programId"] = Value::String(crate::pubkey_to_base58(&program));
+                }
+                v
+            })
+            .collect(),
+    )
+}
+
+/// Render a transaction in the `getTransaction` (base64) result shape — the
+/// inverse of [`from_get_transaction`], used to record full transactions from
+/// any source so replay converts them exactly as it converts RPC fixtures.
+///
+/// # Errors
+/// [`ChainTxError`] if the transaction cannot be re-encoded.
+pub fn to_get_transaction(tx: &ChainTransaction) -> Result<Value, ChainTxError> {
+    let bytes = wire::encode(&tx.wire)?;
+    let version = match tx.wire.version {
+        wire::MessageVersion::Legacy => Value::String("legacy".to_owned()),
+        wire::MessageVersion::V0 => Value::from(0),
+        wire::MessageVersion::V1 => Value::from(1),
+    };
+    let keys = |list: &[crate::Pubkey]| -> Value {
+        Value::Array(
+            list.iter()
+                .map(|k| Value::String(crate::pubkey_to_base58(k)))
+                .collect(),
+        )
+    };
+    let m = &tx.meta;
+    let inner = m.inner_instructions.as_ref().map_or(Value::Null, |groups| {
+        Value::Array(
+            groups
+                .iter()
+                .map(|g| {
+                    serde_json::json!({
+                        "index": g.index,
+                        "instructions": g.instructions.iter().map(|ix| {
+                            serde_json::json!({
+                                "programIdIndex": ix.instruction.program_id_index,
+                                "accounts": ix.instruction.accounts,
+                                "data": bs58::encode(&ix.instruction.data).into_string(),
+                                "stackHeight": ix.stack_height,
+                            })
+                        }).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        )
+    });
+    Ok(serde_json::json!({
+        "slot": tx.slot.0,
+        "blockTime": tx.block_time,
+        "version": version,
+        "transaction": [base64::engine::general_purpose::STANDARD.encode(bytes), "base64"],
+        "meta": {
+            "err": render_failure(m.failure.as_ref()),
+            "fee": m.fee,
+            "preBalances": m.pre_balances,
+            "postBalances": m.post_balances,
+            "preTokenBalances": render_token_balances(&m.pre_token_balances),
+            "postTokenBalances": render_token_balances(&m.post_token_balances),
+            "innerInstructions": inner,
+            "logMessages": m.log_messages,
+            "loadedAddresses": { "writable": keys(&m.loaded_writable), "readonly": keys(&m.loaded_readonly) },
+            "computeUnitsConsumed": m.compute_units_consumed,
+        },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

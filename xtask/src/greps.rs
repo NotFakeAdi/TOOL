@@ -62,8 +62,14 @@ pub const GREP_RULES: &[GrepRule] = &[
             "cu_limit",
         ],
         applies_to: &["crates/"],
-        allowed_in: &["crates/txfmt/"],
-        because: "compute-unit vocabulary belongs to the v0 transaction format only (ADR-027)",
+        // The format crate, plus the Yellowstone converter, which must read
+        // the provider's v1 configuration fields by their protobuf names.
+        allowed_in: &[
+            "crates/txfmt/",
+            "crates/ingest/src/chain.rs",
+            "crates/ingest/tests/chain_conversion.rs",
+        ],
+        because: "compute-unit vocabulary belongs to the transaction format layer only (ADR-027)",
     },
     GrepRule {
         needles: &["Serialize", "Deserialize", "serde"],

@@ -34,6 +34,11 @@ tool-adapter-conformance = { path = "crates/adapter-conformance" }
 
 # external
 arc-swap = "1"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "fast"] }
+getrandom = "0.2"
+zeroize = "1"
 base64 = "0.22"
 blake3 = "1"
 bs58 = "0.5"
