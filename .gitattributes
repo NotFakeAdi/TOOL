@@ -2,3 +2,6 @@
 # and check them out byte for byte, never converting line endings.
 fixtures/** -text
 *.so binary
+
+# Shell scripts run on Linux hosts and in WSL: LF only.
+*.sh text eol=lf

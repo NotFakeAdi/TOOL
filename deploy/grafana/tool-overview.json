@@ -1,0 +1,129 @@
+{
+  "title": "TOOL engine overview",
+  "uid": "tool-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Prometheus"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Kill switch engaged",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "tool_kill_switch_engaged" }]
+    },
+    {
+      "id": 2, "type": "stat", "title": "Journal and ledger writable",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "tool_journal_ok" }]
+    },
+    {
+      "id": 3, "type": "stat", "title": "Engine alerts firing",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "tool_alerts_firing" }]
+    },
+    {
+      "id": 4, "type": "stat", "title": "Open reservations / stuck",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "tool_reservations_open", "legendFormat": "open" },
+        { "refId": "B", "expr": "tool_stuck_reservations", "legendFormat": "stuck" }
+      ]
+    },
+    {
+      "id": 5, "type": "stat", "title": "Disk used (bps; -1 unmeasured)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "tool_disk_used_bps" }]
+    },
+    {
+      "id": 6, "type": "timeseries", "title": "Stream lag (slots; -1 unmeasured)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "tool_stream_lag_slots" }]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Decode failures (bps)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "refId": "A", "expr": "tool_decode_failure_bps" }]
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "Stage latency p99 (ns)",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "tool_stage_latency_nanos{quantile=\"0.99\"}",
+          "legendFormat": "{{stage}}"
+        }
+      ]
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "Attempts per minute",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "60 * rate(tool_events_total{kind=~\"attempts_landed|attempts_failed|attempts_expired|paper_fills|simulations\"}[5m])",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 10, "type": "timeseries", "title": "Daily loss vs stop (lamports)",
+      "gridPos": { "x": 0, "y": 20, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "tool_daily_loss_lamports", "legendFormat": "loss" },
+        { "refId": "B", "expr": "tool_daily_loss_stop_lamports", "legendFormat": "stop" },
+        { "refId": "C", "expr": "tool_daily_spend_lamports", "legendFormat": "fee+tip spend" }
+      ]
+    },
+    {
+      "id": 11, "type": "timeseries", "title": "Land rate (bps) and transport errors",
+      "gridPos": { "x": 12, "y": 20, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "tool_land_rate_bps", "legendFormat": "land rate" },
+        { "refId": "B", "expr": "tool_transport_errors_window", "legendFormat": "transport errors" }
+      ]
+    },
+    {
+      "id": 12, "type": "timeseries", "title": "Wallet drift and balance",
+      "gridPos": { "x": 0, "y": 28, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "refId": "A", "expr": "tool_wallet_drift", "legendFormat": "drift {{wallet}}" },
+        { "refId": "B", "expr": "tool_wallet_balance_lamports", "legendFormat": "balance {{wallet}}" }
+      ]
+    },
+    {
+      "id": 13, "type": "timeseries", "title": "Intents, rejections, decode and drift events per minute",
+      "gridPos": { "x": 0, "y": 36, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "60 * rate(tool_events_total{kind=~\"intents_emitted|intents_rejected|decode_failures|drift_halts|transport_errors|reconnects\"}[5m])",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    }
+  ]
+}

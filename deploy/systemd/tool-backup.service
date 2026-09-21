@@ -1,0 +1,17 @@
+# One backup of the engine's durable state and the encrypted keystore.
+# Triggered by tool-backup.timer. Restores are manual (deploy/scripts/restore.sh).
+[Unit]
+Description=TOOL state backup
+
+[Service]
+Type=oneshot
+User=tool
+Group=tool
+UMask=0077
+ExecStart=/opt/tool/deploy/scripts/backup.sh /var/lib/tool /var/lib/tool/keystore/tool.keystore /var/backups/tool
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/var/lib/tool
+ReadWritePaths=/var/backups/tool

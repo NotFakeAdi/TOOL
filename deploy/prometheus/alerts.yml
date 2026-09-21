@@ -1,0 +1,124 @@
+# Prometheus alert rules for the TOOL engine.
+#
+# Every metric named here is exported by the engine's /metrics endpoint
+# (crates/metrics, crates/engine) - `cargo run -p xtask -- check` fails if a
+# rule names a metric the code does not export, or if an alert has no
+# runbook entry in docs/runbook.md. Thresholds mirror the engine's own
+# alert rules (crates/alerts, Thresholds::default), so the pager and the
+# dashboard agree. Unmeasured gauges export -1.
+groups:
+  - name: tool-engine
+    rules:
+      - alert: ToolEngineDown
+        expr: up{job="tool-engine"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "engine metrics endpoint unreachable for 1m"
+          runbook: "docs/runbook.md#toolenginedown"
+
+      - alert: ToolStreamLag
+        expr: tool_stream_lag_slots > 10
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "ingest {{ $value }} slots behind the cluster"
+          runbook: "docs/runbook.md#toolstreamlag"
+
+      - alert: ToolStreamLagUnmeasured
+        expr: tool_stream_lag_slots < 0
+        for: 2m
+        labels: { severity: degraded }
+        annotations:
+          summary: "stream lag has not been measured for 2m"
+          runbook: "docs/runbook.md#toolstreamlagunmeasured"
+
+      - alert: ToolDecodeFailureSpike
+        expr: tool_decode_failure_bps > 50
+        for: 2m
+        labels: { severity: degraded }
+        annotations:
+          summary: "decode failures at {{ $value }} bps of transactions"
+          runbook: "docs/runbook.md#tooldecodefailurespike"
+
+      - alert: ToolReconciliationDrift
+        expr: max(tool_wallet_drift) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "ledger and chain disagree for a wallet; that wallet is halted"
+          runbook: "docs/runbook.md#toolreconciliationdrift"
+
+      - alert: ToolDriftHalt
+        expr: increase(tool_events_total{kind="drift_halts"}[10m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "a wallet was halted for ledger drift"
+          runbook: "docs/runbook.md#tooldrifthalt"
+
+      - alert: ToolDailyLossApproach
+        expr: tool_daily_loss_stop_lamports > 0 and tool_daily_loss_lamports >= 0.8 * tool_daily_loss_stop_lamports
+        labels: { severity: degraded }
+        annotations:
+          summary: "daily realized loss at 80% of the stop"
+          runbook: "docs/runbook.md#tooldailylossapproach"
+
+      - alert: ToolDailyLossStop
+        expr: tool_daily_loss_stop_lamports > 0 and tool_daily_loss_lamports >= tool_daily_loss_stop_lamports
+        labels: { severity: critical }
+        annotations:
+          summary: "daily loss stop reached; new entries are refused"
+          runbook: "docs/runbook.md#tooldailylossstop"
+
+      - alert: ToolKillSwitchEngaged
+        expr: tool_kill_switch_engaged == 1
+        labels: { severity: critical }
+        annotations:
+          summary: "global kill switch engaged; nothing is being signed"
+          runbook: "docs/runbook.md#toolkillswitchengaged"
+
+      - alert: ToolJournalFailure
+        expr: tool_journal_ok == 0
+        labels: { severity: critical }
+        annotations:
+          summary: "journal or ledger write failed; global kill engaged"
+          runbook: "docs/runbook.md#tooljournalfailure"
+
+      - alert: ToolTransportErrors
+        expr: tool_transport_errors_window > 20
+        for: 1m
+        labels: { severity: degraded }
+        annotations:
+          summary: "{{ $value }} RPC/Jito transport errors in the recent window"
+          runbook: "docs/runbook.md#tooltransporterrors"
+
+      - alert: ToolLandRateLow
+        expr: tool_land_rate_bps >= 0 and tool_land_rate_bps < 5000
+        for: 10m
+        labels: { severity: degraded }
+        annotations:
+          summary: "only {{ $value }} bps of attempts landing"
+          runbook: "docs/runbook.md#toollandratelow"
+
+      - alert: ToolStuckReservations
+        expr: tool_stuck_reservations > 0
+        for: 5m
+        labels: { severity: degraded }
+        annotations:
+          summary: "{{ $value }} risk reservations older than the stuck threshold"
+          runbook: "docs/runbook.md#toolstuckreservations"
+
+      - alert: ToolDiskHigh
+        expr: tool_disk_used_bps > 8500
+        for: 5m
+        labels: { severity: degraded }
+        annotations:
+          summary: "data volume {{ $value }} bps used"
+          runbook: "docs/runbook.md#tooldiskhigh"
+
+      - alert: ToolEngineAlertsFiring
+        expr: tool_alerts_firing > 0
+        for: 5m
+        labels: { severity: info }
+        annotations:
+          summary: "the engine reports {{ $value }} firing alerts (see its alert log)"
+          runbook: "docs/runbook.md#toolenginealertsfiring"

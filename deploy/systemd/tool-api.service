@@ -1,0 +1,46 @@
+# The operator API and dashboard. It holds no keys and no trading state: it
+# reads status from the bus and sends bounded, audited commands. It runs as
+# its own user, which cannot read the engine's data directory or keystore.
+[Unit]
+Description=TOOL operator API and dashboard
+Documentation=file:///opt/tool/docs/runbook.md
+After=network-online.target nats-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tool-api
+Group=tool-api
+ExecStart=/opt/tool/bin/api serve --config /etc/tool/api.toml
+Restart=on-failure
+RestartSec=5
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The engine's data (keystore, journal, ledger) is invisible to the API.
+InaccessiblePaths=/var/lib/tool /etc/tool/engine.env
+ReadWritePaths=/var/lib/tool-api
+ReadOnlyPaths=/etc/tool/api.toml /opt/tool
+
+[Install]
+WantedBy=multi-user.target

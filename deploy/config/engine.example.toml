@@ -1,0 +1,90 @@
+# Example engine configuration: one devnet wallet, a sniper in paper mode,
+# Yellowstone ingest, NATS control plane, loopback metrics. Parsed by a test
+# (`crates/config`), so it cannot drift from the schema. Copy to
+# /etc/tool/engine.toml and edit; unknown keys are rejected, never ignored.
+
+# LIVE trading needs all of: this flag, a strategy in live mode, an unexpired
+# arm file (`engine arm`), and for mainnet a build with the `mainnet-live`
+# feature. This example keeps it off.
+allow_live_trading = false
+
+[[wallets]]
+id = 1
+label = "devnet-1"
+role = "trading"
+key = { store_path = "/var/lib/tool/keystore/tool.keystore", entry_id = "devnet-1" }
+max_mode = "paper"
+address = "Ax8spz2XgK1gG7PTF45dFZj4BmefmhEt1LSTN84xU9fs"
+
+# Canary limits (lamports). The signer re-checks fee, tip and outflow caps
+# independently of these.
+[risk]
+max_notional_per_tx = 50_000_000
+max_exposure_per_wallet = 250_000_000
+max_total_exposure = 500_000_000
+max_fee_per_tx = 500_000
+max_tip_per_tx = 2_000_000
+daily_loss_stop = 100_000_000
+sol_balance_floor = 50_000_000
+max_open_positions = 5
+max_exposure_per_mint = 100_000_000
+max_exposure_per_strategy = 250_000_000
+max_open_reservations = 5
+daily_fee_tip_cap = 50_000_000
+max_trades_per_window = 6
+rate_window_slots = 150
+max_cost_bps = 500
+
+[[strategies]]
+id = "sniper"
+mode = "paper"
+wallets = [1]
+
+[strategies.params]
+kind = "sniper"
+protocols = ["pump"]
+quote_mints = ["So11111111111111111111111111111111111111112"]
+spend = 10_000_000
+daily_spend = 100_000_000
+min_liquidity = 1
+require_no_mint_authority = true
+require_no_freeze_authority = true
+max_transfer_fee_bps = 0
+cooldown_slots = 0
+max_event_age_slots = 10
+max_stream_lag_slots = 5
+max_pending_slots = 5
+exec = { slippage_bps = 500, fee_cap = 100_000, tip_cap = 0 }
+exit = { time_stop_slots = 150 }
+
+[execution]
+policy = "default-v1"
+
+[engine]
+id = "engine-a"
+data_dir = "/var/lib/tool"
+keystore_passphrase_env = "TOOL_KEYSTORE_PASSPHRASE"
+max_attempts = 2
+queue_ttl_slots = 50
+stuck_slots = 1500
+reconcile_every_slots = 150
+paper_balance = 1_000_000_000
+execution_units = 300_000
+typical_priority_fee = 10_000
+
+# The engine refuses to start unless the endpoint reports this genesis hash.
+[cluster]
+rpc_url = "https://api.devnet.solana.com"
+expected_genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+
+[source]
+kind = "yellowstone"
+endpoint = "https://yellowstone.example.invalid:443"
+x_token_env = "YELLOWSTONE_X_TOKEN"
+
+[bus]
+kind = "nats"
+url = "nats://127.0.0.1:4222"
+
+[metrics]
+listen = "127.0.0.1:9464"

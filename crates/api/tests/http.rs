@@ -334,3 +334,16 @@ async fn intelligence_queries_are_answered_or_reported_unknown() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[test]
+fn the_deployment_example_parses() {
+    let text = include_str!("../../../deploy/config/api.example.toml");
+    let config: ApiConfig =
+        toml::from_str(text).expect("deploy/config/api.example.toml must stay valid");
+    assert_eq!(config.engines, vec!["engine-a".to_string()]);
+    assert!(
+        config.listen.starts_with("127.0.0.1:"),
+        "loopback by default"
+    );
+    assert!(config.tokens.iter().any(|t| t.role == Role::Viewer));
+}

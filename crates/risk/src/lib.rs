@@ -409,6 +409,17 @@ impl LimitEngine {
         Lamports::new(self.held(|_| true))
     }
 
+    /// Realized loss and fee/tip spend booked on `day` (zero for any other
+    /// day: the books roll at the first settlement of a new day).
+    #[must_use]
+    pub const fn day_totals(&self, day: u32) -> (u64, u64) {
+        if self.day.day == day {
+            (self.day.realized_loss, self.day.spend)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// How many reservations are live.
     #[must_use]
     pub fn open_count(&self) -> u32 {

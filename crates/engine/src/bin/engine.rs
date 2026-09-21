@@ -10,6 +10,7 @@
 //! engine keys list --keystore <file>
 //! engine backfill --config <file> --address <base58>... [--max <n>] [--rps <n>]
 //! engine backtest --config <file> --recording <file> [--latency <slots>]
+//! engine inspect  --data-dir <dir>
 //! ```
 //!
 //! Key commands print public keys only. The passphrase comes from the
@@ -47,7 +48,7 @@ fn now() -> u64 {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: engine <check|run|arm|disarm|keys|backfill|backtest> ... (see the crate documentation)"
+        "usage: engine <check|run|arm|disarm|keys|backfill|backtest|inspect> ... (see the crate documentation)"
     );
     ExitCode::from(2)
 }
@@ -170,6 +171,79 @@ fn fail(e: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// `engine inspect --data-dir <dir>`: a read-only summary of a data
+/// directory's durable state, for restore drills and incident review. It
+/// opens nothing for writing, so it never trims a torn tail.
+fn inspect(dir: &std::path::Path) -> ExitCode {
+    use std::collections::BTreeMap;
+    use tool_journal::{FileJournal, FileSyncer, RecordKind};
+
+    let journal = dir.join("journal.bin");
+    match FileJournal::<FileSyncer>::scan(&journal) {
+        Ok(r) => {
+            let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut state: BTreeMap<([u8; 32], u32), bool> = BTreeMap::new();
+            for rec in &r.records {
+                let kind = match rec.kind {
+                    RecordKind::Planned => "planned",
+                    RecordKind::Signed => "signed",
+                    RecordKind::Submitted => "submitted",
+                    RecordKind::Terminal => "terminal",
+                };
+                *kinds.entry(kind).or_default() += 1;
+                let terminal = state
+                    .entry((*rec.intent_id.as_bytes(), rec.attempt))
+                    .or_default();
+                *terminal |= rec.kind == RecordKind::Terminal;
+            }
+            let open = state.values().filter(|t| !**t).count();
+            println!(
+                "journal: {} records {kinds:?}; {} attempts, {open} not terminal; torn tail {} bytes",
+                r.records.len(),
+                state.len(),
+                r.torn_tail_bytes
+            );
+        }
+        Err(e) => return fail(format!("journal {}: {e}", journal.display())),
+    }
+    let ledger = dir.join("ledger.bin");
+    match tool_ledger::LedgerStore::scan(&ledger) {
+        Ok(l) => {
+            let report =
+                tool_ledger::store::replay(&l.records).report(&std::collections::BTreeMap::new());
+            println!(
+                "ledger: {} settlements; realized {} fees {} tips {} rent {} net {}; {} open positions; torn tail {} bytes",
+                l.records.len(),
+                report.realized,
+                report.fees,
+                report.tips,
+                report.rent_deposited,
+                report.net_realized,
+                report.unpriced.len() + report.positions.len(),
+                l.torn_tail_bytes
+            );
+        }
+        Err(e) => return fail(format!("ledger {}: {e}", ledger.display())),
+    }
+    let history = dir.join("backfill").join("history.jsonl");
+    if history.exists() {
+        match Recording::load(&history) {
+            Ok(r) => println!(
+                "backfill: {} stored transactions; torn tail {}",
+                r.events.len(),
+                r.partial_tail
+            ),
+            Err(e) => return fail(format!("backfill {}: {e}", history.display())),
+        }
+    }
+    for log in ["audit.jsonl", "alerts.jsonl"] {
+        if let Ok(text) = std::fs::read_to_string(dir.join(log)) {
+            println!("{log}: {} lines", text.lines().count());
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn keys(args: &[String]) -> ExitCode {
     let Some(path) = arg(args, "--keystore").map(PathBuf::from) else {
         return usage();
@@ -248,6 +322,12 @@ fn main() -> ExitCode {
     };
     if command == "keys" {
         return keys(&args);
+    }
+    if command == "inspect" {
+        return match arg(&args, "--data-dir") {
+            Some(dir) => inspect(&PathBuf::from(dir)),
+            None => usage(),
+        };
     }
     let Some(config_path) = arg(&args, "--config").map(PathBuf::from) else {
         return usage();

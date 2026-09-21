@@ -29,6 +29,11 @@ struct Dependency {
 }
 
 /// Workspace root: the directory containing the root `Cargo.toml`.
+/// The workspace root.
+pub fn root() -> PathBuf {
+    workspace_root()
+}
+
 fn workspace_root() -> PathBuf {
     // xtask is always run from the workspace root by `cargo xtask`, but fall
     // back to the manifest directory's parent so direct invocation works too.

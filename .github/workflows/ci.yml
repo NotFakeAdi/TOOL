@@ -42,7 +42,8 @@ jobs:
       - name: Doc tests
         run: cargo test --workspace --doc
 
-      # The architectural boundaries are build failures, not review notes:
+      # The architectural boundaries are build failures, not review notes
+      # (plus the deploy-consistency and secret-scan checks):
       # strategies must not reach the signer, submission, fees or transport;
       # compute-unit vocabulary stays inside the v0 transaction format; the
       # signer has no serialization path; and test doubles never ship.
@@ -51,3 +52,30 @@ jobs:
 
       - name: Docs build
         run: cargo doc --workspace --no-deps
+
+  deps:
+    name: dependency policy (advisories, licenses, sources)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # deny.toml: any RustSec advisory fails unless listed with a reason.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  dashboard:
+    name: dashboard (typecheck, lint, build, tests incl. bundle scan)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test

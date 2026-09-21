@@ -2130,7 +2130,8 @@ impl<S: Syncer> Engine<S> {
             .analytics
             .land(&tool_exec_analytics::Query::default())
             .ok();
-        let (loss, stop) = (0u64, self.risk.limits().daily_loss_stop.get());
+        let (loss, _) = self.risk.day_totals(self.day());
+        let stop = self.risk.limits().daily_loss_stop.get();
         let health = Health {
             slot,
             stream_lag_slots: self.state.lag(),
@@ -2187,6 +2188,37 @@ impl<S: Syncer> Engine<S> {
         self.metrics.gauge(
             "tool_alerts_firing",
             i128::try_from(self.alerts.firing().count()).unwrap_or(0),
+        );
+        // The same health inputs, exported for Prometheus rules
+        // (deploy/prometheus/alerts.yml). Unmeasured values export as -1.
+        let (_, spend) = self.risk.day_totals(self.day());
+        self.metrics
+            .gauge("tool_daily_loss_lamports", i128::from(health.daily_loss));
+        self.metrics.gauge(
+            "tool_daily_loss_stop_lamports",
+            i128::from(health.daily_loss_stop),
+        );
+        self.metrics
+            .gauge("tool_daily_spend_lamports", i128::from(spend));
+        self.metrics.gauge(
+            "tool_decode_failure_bps",
+            health.decode_failure_bps.map_or(-1, i128::from),
+        );
+        self.metrics.gauge(
+            "tool_disk_used_bps",
+            health.disk_used_bps.map_or(-1, i128::from),
+        );
+        self.metrics.gauge(
+            "tool_transport_errors_window",
+            i128::from(health.transport_errors),
+        );
+        self.metrics.gauge(
+            "tool_stuck_reservations",
+            i128::from(health.stuck_reservations),
+        );
+        self.metrics.gauge(
+            "tool_land_rate_bps",
+            health.land_rate.map_or(-1, |(bps, _)| i128::from(bps)),
         );
     }
 

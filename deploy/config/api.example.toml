@@ -1,0 +1,21 @@
+# Example operator API configuration. Parsed by a test (`crates/api`).
+# Tokens are stored as blake3 hashes only: `api hash-token` reads a token on
+# stdin and prints the hash to paste here.
+listen = "127.0.0.1:8080"
+nats_url = "nats://127.0.0.1:4222"
+engines = ["engine-a"]
+dashboard_dir = "/opt/tool/dashboard"
+audit_log = "/var/lib/tool-api/audit.jsonl"
+commands_per_minute = 10
+command_timeout_ms = 3000
+
+[[tokens]]
+# blake3("replace-me-viewer") - replace before use.
+blake3 = "0000000000000000000000000000000000000000000000000000000000000000"
+actor = "phone"
+role = "viewer"
+
+[[tokens]]
+blake3 = "1111111111111111111111111111111111111111111111111111111111111111"
+actor = "operator"
+role = "operator"

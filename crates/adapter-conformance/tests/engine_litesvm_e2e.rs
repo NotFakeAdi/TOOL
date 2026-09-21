@@ -647,6 +647,20 @@ fn a_launch_is_sniped_executed_settled_reconciled_and_exited_on_a_local_chain() 
             .all(|r| *r == RouteId::Rpc),
         "untipped trades go to RPC"
     );
+    // A losing round trip reaches the daily-loss figure the alerts and the
+    // Prometheus rules watch.
+    let realized: i128 = done.realized.parse().unwrap();
+    assert!(realized < 0, "the curve's fees make this round trip lose");
+    let text = done.metrics.render_prometheus();
+    let gauge = |name: &str| -> i128 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} missing:\n{text}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(gauge("tool_daily_loss_lamports"), -realized);
+    assert!(gauge("tool_daily_loss_stop_lamports") > 0);
 }
 
 #[test]

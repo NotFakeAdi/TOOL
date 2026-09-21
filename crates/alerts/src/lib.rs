@@ -420,6 +420,35 @@ mod tests {
     }
 
     #[test]
+    fn stream_lag_decode_failures_drift_and_daily_loss_approach_each_fire() {
+        let mut alerts = Alerts::new(Thresholds::default());
+        let mut sink = JsonLines::new(Vec::new());
+        assert!(alerts.evaluate(&healthy(), &mut sink).is_empty());
+        let t = Thresholds::default();
+        let mut h = healthy();
+        h.stream_lag_slots = Some(t.stream_lag_slots + 1);
+        h.decode_failure_bps = Some(t.decode_failure_bps + 1);
+        h.drift = vec![(2, 1)];
+        h.daily_loss_stop = 10_000;
+        h.daily_loss = 10_000 * u64::from(t.daily_loss_warn_bps) / 10_000;
+        let mut keys: Vec<String> = alerts
+            .evaluate(&h, &mut sink)
+            .into_iter()
+            .filter(|a| a.firing)
+            .map(|a| a.key)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "daily_loss_near",
+                "decode_failures",
+                "drift_wallet_2",
+                "stream_lag"
+            ]
+        );
+    }
+    #[test]
     fn failed_delivery_is_retried() {
         struct Down(bool);
         impl AlertSink for Down {

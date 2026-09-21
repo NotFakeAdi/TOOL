@@ -7,9 +7,12 @@
 //! - vocabulary rules (no floats in money types, compute-unit vocabulary
 //!   confined to the v0 transaction format, no serialization in the signer)
 
+mod deploy;
 mod greps;
 mod metadata;
+mod region;
 mod rules;
+mod secrets;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,10 +27,13 @@ fn main() -> ExitCode {
         "check" => run_check(),
         "check-deps" => run_deps(),
         "check-greps" => run_greps(),
+        "check-deploy" => run_deploy(),
+        "check-secrets" => run_secrets(),
         "storage" => run_storage(),
+        "region" => run_region(),
         other => {
             eprintln!(
-                "unknown command '{other}'; expected check | check-deps | check-greps | storage"
+                "unknown command '{other}'; expected check | check-deps | check-greps | check-deploy | check-secrets | storage | region"
             );
             ExitCode::from(2)
         }
@@ -98,10 +104,71 @@ fn run_storage() -> ExitCode {
 fn run_check() -> ExitCode {
     let deps = run_deps();
     let greps = run_greps();
-    if deps == ExitCode::SUCCESS && greps == ExitCode::SUCCESS {
+    let deploy = run_deploy();
+    let secrets = run_secrets();
+    if [deps, greps, deploy, secrets]
+        .iter()
+        .all(|c| *c == ExitCode::SUCCESS)
+    {
         println!("xtask: all architectural checks passed");
         ExitCode::SUCCESS
     } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run_deploy() -> ExitCode {
+    let root = metadata::root();
+    let read = |p: &str| std::fs::read_to_string(root.join(p));
+    let (rules, runbook, alerts_src, metrics_src) = match (
+        read("deploy/prometheus/alerts.yml"),
+        read("docs/runbook.md"),
+        read("crates/alerts/src/lib.rs"),
+        read("crates/metrics/src/lib.rs"),
+    ) {
+        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+        _ => {
+            eprintln!("xtask: deploy check could not read its inputs");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut dashboards = String::new();
+    if let Ok(entries) = std::fs::read_dir(root.join("deploy/grafana")) {
+        for e in entries.flatten() {
+            if e.path().extension().is_some_and(|x| x == "json") {
+                dashboards.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+            }
+        }
+    }
+    let sources: Vec<(String, String)> = match metadata::read_rust_sources() {
+        Ok(files) => files
+            .into_iter()
+            .filter(|(path, _)| path.contains("/src/"))
+            .collect(),
+        Err(err) => {
+            eprintln!("xtask: could not read sources: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let problems = deploy::problems(&deploy::Inputs {
+        rules: &rules,
+        dashboards: &dashboards,
+        runbook: &runbook,
+        sources: &sources,
+        alerts_src: &alerts_src,
+        metrics_src: &metrics_src,
+    });
+    if problems.is_empty() {
+        println!(
+            "xtask: deploy rules ok ({} alerts, dashboards and runbook consistent with exported metrics)",
+            deploy::alert_names(&rules).len()
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("xtask: {} deploy inconsistency(ies):", problems.len());
+        for p in &problems {
+            eprintln!("  {p}");
+        }
         ExitCode::FAILURE
     }
 }
@@ -150,6 +217,87 @@ fn run_greps() -> ExitCode {
         eprintln!("xtask: {} vocabulary violation(s):", failures.len());
         for failure in &failures {
             eprintln!("  {failure}");
+        }
+        ExitCode::FAILURE
+    }
+}
+
+/// `cargo run -p xtask -- region [--samples N] [host:port ...]`: TCP
+/// handshake RTT to every Jito block-engine region, plus any extra endpoints
+/// (RPC, gRPC providers). Measures this host only.
+fn run_region() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut samples = 5usize;
+    let mut extra = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--samples" {
+            samples = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(5);
+            i += 2;
+        } else {
+            extra.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let timeout = std::time::Duration::from_secs(3);
+    let mut results = Vec::new();
+    for (label, host) in region::JITO_MAINNET
+        .iter()
+        .chain(region::JITO_TESTNET.iter())
+    {
+        results.push(region::measure(label, host, 443, samples, timeout));
+    }
+    for endpoint in &extra {
+        let (host, port) = endpoint
+            .rsplit_once(':')
+            .and_then(|(h, p)| p.parse().ok().map(|p| (h, p)))
+            .unwrap_or((endpoint.as_str(), 443));
+        results.push(region::measure(endpoint, host, port, samples, timeout));
+    }
+    print!("{}", region::table(results));
+    ExitCode::SUCCESS
+}
+
+/// Scan every file git tracks for secret material.
+fn run_secrets() -> ExitCode {
+    let root = metadata::root();
+    let listed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output();
+    let Ok(listed) = listed.map(|o| o.stdout) else {
+        eprintln!("xtask: secret scan needs git to list tracked files");
+        return ExitCode::FAILURE;
+    };
+    let mut findings = Vec::new();
+    let mut scanned = 0usize;
+    for path in listed.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = String::from_utf8_lossy(path).into_owned();
+        let Ok(bytes) = std::fs::read(root.join(&path)) else {
+            continue; // deleted in the working tree
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            // Binary (program dumps): only the name can mark it.
+            findings.extend(secrets::scan_file(&path, ""));
+            continue;
+        };
+        scanned += 1;
+        findings.extend(secrets::scan_file(&path, &text));
+    }
+    if findings.is_empty() {
+        println!("xtask: secret scan ok ({scanned} text files)");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("xtask: {} possible secret(s):", findings.len());
+        for f in &findings {
+            eprintln!("  {}:{}: {}", f.path, f.line, f.what);
         }
         ExitCode::FAILURE
     }

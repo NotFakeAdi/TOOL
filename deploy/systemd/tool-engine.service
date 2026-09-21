@@ -1,0 +1,57 @@
+# The trading engine: the whole hot path in one process.
+#
+# Install: see deploy/README.md. Runs as the `tool` user, which alone can
+# read the keystore. The passphrase comes from an EnvironmentFile readable
+# by root and the `tool` group only - never from the command line.
+[Unit]
+Description=TOOL trading engine
+Documentation=file:///opt/tool/docs/runbook.md
+After=network-online.target nats-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tool
+Group=tool
+EnvironmentFile=/etc/tool/engine.env
+ExecStartPre=/opt/tool/bin/engine check --config /etc/tool/engine.toml
+ExecStart=/opt/tool/bin/engine run --config /etc/tool/engine.toml
+# SIGINT is the engine's graceful stop (it finishes the tick, journal intact).
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+# A crash loop is a signal, not something to hide.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Hardening: nothing but the data directory is writable.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/tool
+ReadOnlyPaths=/etc/tool /opt/tool
+LimitNOFILE=65536
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

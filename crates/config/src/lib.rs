@@ -371,6 +371,20 @@ kind = "none"
 "#;
 
     #[test]
+    fn the_deployment_example_parses_and_keeps_live_off() {
+        let config = Config::load_str(include_str!("../../../deploy/config/engine.example.toml"))
+            .expect("deploy/config/engine.example.toml must stay valid");
+        assert!(!config.allow_live_trading);
+        assert!(
+            config
+                .strategies
+                .iter()
+                .all(|s| matches!(s.mode, Mode::Off | Mode::Paper))
+        );
+        assert!(config.metrics.is_some());
+    }
+
+    #[test]
     fn a_valid_configuration_parses() {
         let config = Config::load_str(VALID).expect("valid config should parse");
         assert_eq!(config.strategies[0].mode, Mode::Paper);
