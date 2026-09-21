@@ -19,6 +19,7 @@
 //! live wallet is a halt condition.
 
 pub mod pnl;
+pub mod store;
 
 use std::collections::BTreeMap;
 
@@ -29,6 +30,7 @@ use tool_types::tx::Instruction;
 use tool_types::{Pubkey, Signature, Slot};
 
 pub use pnl::{Lot, MarkPrice, PnlReport, PositionBook, PositionPnl, Unpriced};
+pub use store::{LedgerStore, SettlementRecord, StoreError};
 
 /// `So11111111111111111111111111111111111111112`, whose token balances are
 /// SOL value.

@@ -14,7 +14,7 @@ use tool_execution::records::{self, TerminalRecord};
 use tool_execution::{RouteId, SubmissionPolicy};
 use tool_fees::FeePolicy;
 use tool_journal::{FileJournal, JournalRecord, RecordKind, Syncer};
-use tool_ledger::{Holdings, wallet_effects};
+use tool_ledger::{Holdings, LedgerStore, SettlementRecord, wallet_effects};
 use tool_market::state::MarketState;
 use tool_metrics::{Counter, Metrics, Stage};
 use tool_opportunity::{Approved, Candidate, OpportunityEngine, RiskInputs};
@@ -108,6 +108,9 @@ pub struct EngineConfig {
     pub alert_log: Option<std::path::PathBuf>,
     /// Where commands are audited (JSON lines).
     pub audit_log: Option<std::path::PathBuf>,
+    /// The durable ledger of settled transactions (lots and PnL survive
+    /// restarts). `None` keeps positions in memory only.
+    pub ledger_path: Option<std::path::PathBuf>,
 }
 
 /// One unit of wallet work: the legs of one attempt.
@@ -203,6 +206,7 @@ pub struct Engine<S: Syncer> {
     pending: Vec<Candidate>,
     tracked: BTreeMap<(IntentId, u32), Tracked>,
     live: Book,
+    ledger: Option<LedgerStore>,
     paper: Book,
     analytics: Analytics,
     alerts: Alerts,
@@ -392,7 +396,57 @@ impl<S: Syncer> Engine<S> {
             },
             None => Box::new(std::io::sink()),
         };
-        Self {
+        // The durable ledger: lots, cost basis and realized PnL survive a
+        // restart. A ledger that cannot be read halts trading, fail-closed.
+        let mut startup_notes: Vec<(&'static str, String)> = Vec::new();
+        let mut live = Book::new(BookKind::Live);
+        let mut ledger_ok = true;
+        let ledger =
+            parts
+                .config
+                .ledger_path
+                .as_ref()
+                .and_then(|path| match LedgerStore::open(path) {
+                    Ok((store, loaded)) => {
+                        let unique = store.len() as u64;
+                        live.restore_positions(tool_ledger::store::replay(&loaded.records), unique);
+                        startup_notes.push((
+                            "info",
+                            format!(
+                                "ledger restored {unique} settlements from {}",
+                                path.display()
+                            ),
+                        ));
+                        if loaded.torn_tail_bytes > 0 {
+                            startup_notes.push((
+                                "warning",
+                                format!(
+                                    "ledger: cut off a torn tail of {} bytes (crash mid-append)",
+                                    loaded.torn_tail_bytes
+                                ),
+                            ));
+                        }
+                        Some(store)
+                    }
+                    Err(e) => {
+                        ledger_ok = false;
+                        startup_notes.push((
+                            "critical",
+                            format!("ledger unreadable; global kill engaged: {e}"),
+                        ));
+                        None
+                    }
+                });
+        if parts.journal.discarded_tail_bytes() > 0 {
+            startup_notes.push((
+                "warning",
+                format!(
+                    "journal: cut off a torn tail of {} bytes (crash mid-append)",
+                    parts.journal.discarded_tail_bytes()
+                ),
+            ));
+        }
+        let mut engine = Self {
             alerts: Alerts::new(parts.config.alert_thresholds),
             alert_sink: JsonLines::new(sink),
             opportunity: OpportunityEngine::new(parts.priorities),
@@ -413,7 +467,8 @@ impl<S: Syncer> Engine<S> {
             metrics: parts.metrics,
             pending: Vec::new(),
             tracked: BTreeMap::new(),
-            live: Book::new(BookKind::Live),
+            live,
+            ledger,
             paper,
             analytics: Analytics::default(),
             log: VecDeque::new(),
@@ -431,7 +486,15 @@ impl<S: Syncer> Engine<S> {
             launches: VecDeque::new(),
             scanner: tool_scanner::Scanner::new(150),
             config_summary: Vec::new(),
+        };
+        if !ledger_ok {
+            engine.journal_ok = false;
+            engine.risk.set_global_kill(KillState::Engaged);
         }
+        for (level, message) in startup_notes {
+            engine.note(level, message);
+        }
+        engine
     }
 
     fn note(&mut self, level: &'static str, message: String) {
@@ -1673,30 +1736,32 @@ impl<S: Syncer> Engine<S> {
                         .unwrap_or(u64::MAX),
                     9,
                 );
-                if let [(mint, side, _)] = covered.as_slice() {
-                    let (r, d) = self.live.apply_effects(wallet, *mint, *side, &effects);
+                // Durable before the book changes; a settlement already in
+                // the ledger (re-tracked after a restart) is not applied twice.
+                // Several legs in one transaction realize the net SOL flow and
+                // hold token residuals at zero cost (SettlementRecord::apply).
+                let record = SettlementRecord {
+                    wallet,
+                    legs: covered.iter().map(|(m, s, _)| (*m, *s)).collect(),
+                    effects: effects.clone(),
+                };
+                let fresh = match self.ledger.as_mut().map(|l| l.append(&record)) {
+                    None | Some(Ok(true)) => true,
+                    Some(Ok(false)) => false,
+                    Some(Err(e)) => {
+                        self.journal_ok = false;
+                        self.risk.set_global_kill(KillState::Engaged);
+                        self.note(
+                            "critical",
+                            format!("ledger append failed; global kill engaged: {e}"),
+                        );
+                        true
+                    }
+                };
+                if fresh {
+                    let (r, d) = self.live.settle(&record);
                     realized += r;
                     delta += d;
-                } else {
-                    // Several legs in one transaction (atomic arbitrage): the
-                    // SOL result is realized now; a token residual is held at
-                    // zero cost, so a later sale realizes exactly its proceeds
-                    // and the total over both equals the chain's SOL flow.
-                    self.live.apply_holdings_and_costs(wallet, &effects);
-                    realized += effects.trade_sol_including_wsol();
-                    for (mint, units) in &effects.tokens {
-                        if *units > 0 && *mint != tool_ledger::WSOL_MINT {
-                            let (_, d) = self.live.record_trade(
-                                wallet,
-                                *mint,
-                                Side::Buy,
-                                *units,
-                                0,
-                                effects.slot,
-                            );
-                            delta += d;
-                        }
-                    }
                 }
                 if success {
                     for (mint, _, intent_id) in &covered {

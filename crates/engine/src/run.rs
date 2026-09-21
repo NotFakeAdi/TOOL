@@ -240,6 +240,7 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
             alert_thresholds: tool_alerts::Thresholds::default(),
             alert_log: Some(data_dir.join("alerts.jsonl")),
             audit_log: Some(data_dir.join("audit.jsonl")),
+            ledger_path: Some(data_dir.join("ledger.bin")),
         },
         state,
         strategies: plan.strategies,

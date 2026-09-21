@@ -26,3 +26,6 @@ fixtures/raw/
 # Recorded transaction fixtures are named by signature, and a base58
 # signature can start with "id"; they are public chain data, not keys.
 !fixtures/mainnet/*/*/tx/*.json
+# The IDL manifest is fixture provenance (program ids, hashes), not a key;
+# the adapters idl_errors test reads it, so it must be tracked.
+!fixtures/programs/idl-manifest.json

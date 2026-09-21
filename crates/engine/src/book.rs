@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use tool_adapters::keys;
-use tool_ledger::{Drift, Holdings, PnlReport, PositionBook, WalletEffects, reconcile};
+use tool_ledger::{Drift, Holdings, PnlReport, PositionBook, SettlementRecord, reconcile};
 use tool_market::state::{MarketState, PositionSource};
 use tool_types::{PositionFacts, Pubkey, Side, Slot, WalletId};
 
@@ -60,33 +60,23 @@ impl Book {
         self.holdings.get_mut(&wallet)
     }
 
-    /// Apply a landed transaction's decoded effects for one leg's mint.
-    /// Returns realized PnL (sells) and the position change.
-    pub fn apply_effects(
-        &mut self,
-        wallet: WalletId,
-        mint: Pubkey,
-        side: Side,
-        effects: &WalletEffects,
-    ) -> (i128, i8) {
-        self.apply_holdings_and_costs(wallet, effects);
-        let units = effects.tokens.get(&mint).copied().unwrap_or(0);
-        let lamports = effects.trade_sol_including_wsol();
+    /// Apply one landed transaction's settlement: the wallet's balance
+    /// changes, then lots and cost lines through the ledger crate's single
+    /// settlement rule (the same function a restart replays). Returns realized
+    /// PnL and the position change.
+    pub fn settle(&mut self, record: &SettlementRecord) -> (i128, i8) {
+        if let Some(h) = self.holdings.get_mut(&record.wallet) {
+            h.apply(&record.effects);
+        }
         self.fills += 1;
-        self.record_trade(wallet, mint, side, units, lamports, effects.slot)
+        record.apply(&mut self.positions)
     }
 
-    /// Apply a transaction's balance changes and cost lines, without trades.
-    pub fn apply_holdings_and_costs(&mut self, wallet: WalletId, effects: &WalletEffects) {
-        if let Some(h) = self.holdings.get_mut(&wallet) {
-            h.apply(effects);
-        }
-        self.positions.costs(
-            effects.fee,
-            effects.tips,
-            0,
-            i128::from(effects.rent_deposits) - i128::from(effects.rent_reclaimed),
-        );
+    /// Restore lots, costs and realized PnL replayed from the durable ledger.
+    /// Holdings are not restored: they come from chain truth at startup.
+    pub fn restore_positions(&mut self, positions: PositionBook, fills: u64) {
+        self.positions = positions;
+        self.fills = fills;
     }
 
     /// Record a trade: `units` base delta (positive on buys) against
@@ -100,29 +90,8 @@ impl Book {
         lamports: i128,
         slot: Slot,
     ) -> (i128, i8) {
-        match side {
-            Side::Buy if units > 0 => {
-                let had = self.positions.held(wallet, &mint) > 0;
-                self.positions.buy(
-                    wallet,
-                    mint,
-                    units.unsigned_abs(),
-                    lamports.unsigned_abs(),
-                    slot,
-                );
-                (0, i8::from(!had))
-            }
-            Side::Sell if units < 0 => {
-                let sold = units.unsigned_abs().min(self.positions.held(wallet, &mint));
-                let realized = self
-                    .positions
-                    .sell(wallet, mint, sold, lamports.max(0).unsigned_abs())
-                    .unwrap_or(0);
-                let closed = self.positions.held(wallet, &mint) == 0;
-                (realized, -i8::from(closed))
-            }
-            _ => (0, 0),
-        }
+        self.positions
+            .apply_trade(wallet, mint, side, units, lamports, slot)
     }
 
     /// Record estimated costs of a paper fill.

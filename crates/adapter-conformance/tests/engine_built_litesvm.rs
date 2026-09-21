@@ -9,13 +9,9 @@
 
 mod harness;
 
-use harness::{Snapshot, Vm, to_address};
-use solana_message::compiled_instruction::CompiledInstruction as SolCompiled;
-use solana_message::v0::{Message as V0Message, MessageAddressTableLookup};
-use solana_message::{Hash, MessageHeader, VersionedMessage};
-use solana_transaction::versioned::VersionedTransaction;
+use harness::{Snapshot, Vm, to_address, to_versioned};
 use tool_chain_state::AccountRecord;
-use tool_chain_tx::wire::{self, MessageVersion};
+use tool_chain_tx::wire;
 use tool_engine::builder::{self, FeeInputs};
 use tool_fees::{Congestion, TieredFeePolicy, Urgency};
 use tool_market::state::{MarketState, PoolEntry};
@@ -74,45 +70,6 @@ fn state(snapshot: &Snapshot, mint: Pubkey) -> MarketState {
         },
     );
     s
-}
-
-fn to_versioned(bytes: &[u8]) -> VersionedTransaction {
-    let tx = wire::decode(bytes).unwrap();
-    assert_eq!(tx.version, MessageVersion::V0);
-    VersionedTransaction {
-        signatures: tx
-            .signatures
-            .iter()
-            .map(|s| solana_signature::Signature::from(*s.as_bytes()))
-            .collect(),
-        message: VersionedMessage::V0(V0Message {
-            header: MessageHeader {
-                num_required_signatures: tx.header.num_required_signatures,
-                num_readonly_signed_accounts: tx.header.num_readonly_signed,
-                num_readonly_unsigned_accounts: tx.header.num_readonly_unsigned,
-            },
-            account_keys: tx.static_keys.iter().map(to_address).collect(),
-            recent_blockhash: Hash::new_from_array(tx.recent_blockhash),
-            instructions: tx
-                .instructions
-                .iter()
-                .map(|i| SolCompiled {
-                    program_id_index: i.program_id_index,
-                    accounts: i.accounts.clone(),
-                    data: i.data.clone(),
-                })
-                .collect(),
-            address_table_lookups: tx
-                .lookups
-                .iter()
-                .map(|l| MessageAddressTableLookup {
-                    account_key: to_address(&l.table),
-                    writable_indexes: l.writable_indexes.clone(),
-                    readonly_indexes: l.readonly_indexes.clone(),
-                })
-                .collect(),
-        }),
-    }
 }
 
 fn intent(

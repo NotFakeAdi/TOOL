@@ -20,9 +20,14 @@ use solana_address::Address;
 use solana_clock::Clock;
 use solana_instruction::{AccountMeta as SolanaAccountMeta, Instruction as SolanaInstruction};
 use solana_message::Message;
+use solana_message::compiled_instruction::CompiledInstruction as SolCompiled;
+use solana_message::v0::{Message as V0Message, MessageAddressTableLookup};
+use solana_message::{Hash, MessageHeader, VersionedMessage};
 use solana_rent::Rent;
 use solana_transaction::Transaction;
+use solana_transaction::versioned::VersionedTransaction;
 use tool_adapters::{Instruction, LockSet};
+use tool_chain_tx::wire::{self, MessageVersion};
 use tool_types::Pubkey;
 
 /// SPL Token account length.
@@ -479,5 +484,49 @@ impl tool_market::AccountSource for Snapshot {
             data: &a.data,
             slot: tool_types::Slot(self.context_slot),
         })
+    }
+}
+
+/// Convert our wire encoding into the SDK's versioned transaction, byte for
+/// byte (v0 only; the engine's builder emits v0).
+///
+/// # Panics
+/// On bytes that do not decode or are not v0.
+pub fn to_versioned(bytes: &[u8]) -> VersionedTransaction {
+    let tx = wire::decode(bytes).unwrap();
+    assert_eq!(tx.version, MessageVersion::V0);
+    VersionedTransaction {
+        signatures: tx
+            .signatures
+            .iter()
+            .map(|s| solana_signature::Signature::from(*s.as_bytes()))
+            .collect(),
+        message: VersionedMessage::V0(V0Message {
+            header: MessageHeader {
+                num_required_signatures: tx.header.num_required_signatures,
+                num_readonly_signed_accounts: tx.header.num_readonly_signed,
+                num_readonly_unsigned_accounts: tx.header.num_readonly_unsigned,
+            },
+            account_keys: tx.static_keys.iter().map(to_address).collect(),
+            recent_blockhash: Hash::new_from_array(tx.recent_blockhash),
+            instructions: tx
+                .instructions
+                .iter()
+                .map(|i| SolCompiled {
+                    program_id_index: i.program_id_index,
+                    accounts: i.accounts.clone(),
+                    data: i.data.clone(),
+                })
+                .collect(),
+            address_table_lookups: tx
+                .lookups
+                .iter()
+                .map(|l| MessageAddressTableLookup {
+                    account_key: to_address(&l.table),
+                    writable_indexes: l.writable_indexes.clone(),
+                    readonly_indexes: l.readonly_indexes.clone(),
+                })
+                .collect(),
+        }),
     }
 }

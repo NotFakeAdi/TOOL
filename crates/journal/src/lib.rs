@@ -170,15 +170,22 @@ pub struct FileJournal<S: Syncer> {
     next_seq: u64,
     attempts: HashMap<(IntentId, u32), AttemptProgress>,
     latest: HashMap<IntentId, u32>,
+    discarded_tail_bytes: u64,
 }
 
 impl<S: Syncer> FileJournal<S> {
     /// Open (creating if needed) and replay the existing records, so ordering
     /// is enforced against everything written before a restart.
     ///
+    /// A torn tail — the partial record of a write the process died in — is
+    /// cut off before anything new is appended. Appending after it instead
+    /// would hide every later record from the next restart's scan, which
+    /// stops at the first unreadable byte.
+    ///
     /// # Errors
-    /// [`JournalError`] if the file cannot be read or holds records that
-    /// break the ordering rules (which would mean corruption or tampering).
+    /// [`JournalError`] if the file cannot be read, is corrupt before its
+    /// tail, or holds records that break the ordering rules (which would mean
+    /// corruption or tampering).
     pub fn open(path: impl AsRef<Path>, syncer: S) -> Result<Self, JournalError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
@@ -192,6 +199,11 @@ impl<S: Syncer> FileJournal<S> {
             .append(true)
             .read(true)
             .open(&path)?;
+        if recovery.torn_tail_bytes > 0 {
+            let valid = file.metadata()?.len() - recovery.torn_tail_bytes;
+            file.set_len(valid)?;
+            syncer.sync(&file)?;
+        }
         let mut journal = Self {
             file,
             path,
@@ -199,6 +211,7 @@ impl<S: Syncer> FileJournal<S> {
             next_seq: 1,
             attempts: HashMap::new(),
             latest: HashMap::new(),
+            discarded_tail_bytes: recovery.torn_tail_bytes,
         };
         for record in &recovery.records {
             journal.admit(&record.intent_id, record.attempt, record.kind)?;
@@ -392,11 +405,20 @@ impl<S: Syncer> FileJournal<S> {
         &self.path
     }
 
+    /// Bytes of a torn tail cut off when this journal was opened (0 when the
+    /// file ended on a complete record). Non-zero means the previous process
+    /// died mid-append; worth an operator's attention, not a failure.
+    #[must_use]
+    pub const fn discarded_tail_bytes(&self) -> u64 {
+        self.discarded_tail_bytes
+    }
+
     /// Read every valid record from a journal file.
     ///
     /// # Errors
     /// [`JournalError::Io`] if the file cannot be read, or
-    /// [`JournalError::Corrupt`] for a checksummed record with an unknown kind.
+    /// [`JournalError::Corrupt`] for a checksummed record with an unknown kind,
+    /// or a checksum failure anywhere but the final record.
     pub fn scan(path: impl AsRef<Path>) -> Result<Recovery, JournalError> {
         let path = path.as_ref();
         if !path.exists() {
@@ -422,7 +444,17 @@ impl<S: Syncer> FileJournal<S> {
             let record_bytes = &bytes[offset..offset + HEADER_LEN + payload_len];
             let stored_hash = &bytes[offset + HEADER_LEN + payload_len..offset + total];
             if blake3::hash(record_bytes).as_bytes() != stored_hash {
-                break; // torn or corrupt: stop, do not guess
+                // The last record: a write that never completed (a torn
+                // tail). Anything before the last record was durable before
+                // the next append began, so a failure there is corruption,
+                // and truncating would destroy the valid records after it.
+                if remaining == total {
+                    break;
+                }
+                return Err(JournalError::Corrupt {
+                    offset: offset as u64,
+                    reason: "checksum failure before the tail",
+                });
             }
             let kind = RecordKind::from_byte(header[44]).ok_or(JournalError::Corrupt {
                 offset: offset as u64,

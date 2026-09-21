@@ -196,6 +196,7 @@ fn engine_with(
             alert_thresholds: tool_alerts::Thresholds::default(),
             alert_log: Some(dir.join("alerts.jsonl")),
             audit_log: Some(dir.join("audit.jsonl")),
+            ledger_path: Some(dir.join("ledger.bin")),
         },
         state,
         strategies: vec![StrategySlot {

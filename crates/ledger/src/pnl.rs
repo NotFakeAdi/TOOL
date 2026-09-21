@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use tool_types::{Pubkey, Slot, WalletId};
+use tool_types::{Pubkey, Side, Slot, WalletId};
 
 /// Units bought together at one cost.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +163,50 @@ impl PositionBook {
             - i128::try_from(cost).unwrap_or(i128::MAX);
         self.realized += pnl;
         Ok(pnl)
+    }
+
+    /// Realize a SOL result that has no lot behind it (several legs settled
+    /// in one transaction, where the net SOL flow is the result).
+    pub fn realize(&mut self, lamports: i128) {
+        self.realized += lamports;
+    }
+
+    /// Record one trade from decoded deltas: `units` base delta (positive on
+    /// buys) against `lamports` of trade value (negative when paying).
+    /// Returns realized PnL and the change in open positions (+1 opened,
+    /// −1 closed, 0 otherwise). A sale larger than the tracked position (units
+    /// acquired outside this book) realizes only against what is tracked.
+    pub fn apply_trade(
+        &mut self,
+        wallet: WalletId,
+        mint: Pubkey,
+        side: Side,
+        units: i128,
+        lamports: i128,
+        slot: Slot,
+    ) -> (i128, i8) {
+        match side {
+            Side::Buy if units > 0 => {
+                let had = self.held(wallet, &mint) > 0;
+                self.buy(
+                    wallet,
+                    mint,
+                    units.unsigned_abs(),
+                    lamports.unsigned_abs(),
+                    slot,
+                );
+                (0, i8::from(!had))
+            }
+            Side::Sell if units < 0 => {
+                let sold = units.unsigned_abs().min(self.held(wallet, &mint));
+                let realized = self
+                    .sell(wallet, mint, sold, lamports.max(0).unsigned_abs())
+                    .unwrap_or(0);
+                let closed = self.held(wallet, &mint) == 0;
+                (realized, -i8::from(closed))
+            }
+            _ => (0, 0),
+        }
     }
 
     /// Record costs.

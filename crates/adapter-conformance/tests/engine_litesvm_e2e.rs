@@ -1,0 +1,650 @@
+//! The whole engine against a local chain: LiteSVM runs the dumped pump
+//! program on recorded mainnet state and stands in for the cluster.
+//!
+//! ```text
+//! launch event → sniper → opportunity/risk → wallet actor → builder
+//!   → journal → signer (plan revalidation, real ed25519) → router
+//!   → LiteSVM executes (signature and blockhash checks on)
+//!   → confirmation → settlement from the executed transaction's balances
+//!   → durable ledger → reconciliation against the VM's accounts
+//!   → exit by rule → realized PnL → restart replays the ledger, re-signs nothing
+//! ```
+//!
+//! The chain truth the engine settles from is built from the VM's accounts
+//! before and after each transaction (lamports, token accounts, the fee the
+//! runtime charged, inner instructions), the way an RPC node builds
+//! transaction metadata. Every ledger number is then compared with the VM's
+//! own accounts, measured independently.
+
+mod harness;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use harness::{Snapshot, Vm, to_address, to_pubkey, to_versioned};
+use litesvm::LiteSVM;
+use solana_clock::Clock;
+use tool_adapters::keys::{TOKEN_2022_PROGRAM, TOKEN_PROGRAM, WSOL_MINT};
+use tool_chain_state::AccountRecord;
+use tool_chain_tx::wire::{self, CompiledInstruction};
+use tool_chain_tx::{
+    ChainTransaction, InnerInstruction, InnerInstructions, TokenBalance, TransactionFailure,
+    TransactionMeta,
+};
+use tool_engine::gate::{Cluster as ClusterId, LiveGate};
+use tool_engine::wallets::WalletSpec;
+use tool_engine::{Cluster, Engine, EngineConfig, EngineParts, StrategySlot};
+use tool_execution::lifecycle::{ChainView, Router, SignedMember};
+use tool_execution::{DefaultV1Submission, RouteId};
+use tool_fees::{Congestion, TieredFeePolicy, Urgency};
+use tool_journal::{FileJournal, FileSyncer, RecordKind};
+use tool_ledger::{Holdings, LedgerStore};
+use tool_market::state::{MarketState, PoolEntry};
+use tool_metrics::Metrics;
+use tool_risk::RiskLimits;
+use tool_rpc::RpcError;
+use tool_rpc::solana::{Commitment, SignatureStatus, Simulation};
+use tool_signer::{LocalSigner, RateLimit, SigningKey};
+use tool_strategy::common::{ExitPolicy, ExitRule};
+use tool_strategy::sniper::{Sniper, SniperConfig};
+use tool_txfmt::V0Format;
+use tool_types::{
+    Certainty, EventKey, EventKind, EventProvenance, Lamports, MarketEvent, MarketPayload, Mode,
+    ProtocolId, Pubkey, Signature, Slot, SourceId, StrategyId, WalletId,
+};
+use tool_wallet_graph::GraphConfig;
+
+const TIP_ACCOUNTS: std::ops::Range<u8> = 100..108;
+const START_SOL: u64 = 5_000_000_000;
+
+/// A LiteSVM-backed cluster.
+struct Chain {
+    vm: RefCell<Vm>,
+    height: Cell<u64>,
+    landed: RefCell<BTreeMap<Signature, ChainTransaction>>,
+    touched: RefCell<BTreeSet<Pubkey>>,
+    executions: Cell<u32>,
+    submissions: Cell<u32>,
+    routes: RefCell<Vec<RouteId>>,
+}
+
+impl Chain {
+    fn new(snapshot: &Snapshot, wallet: Pubkey) -> Self {
+        let mut vm = Vm::new(snapshot);
+        // The harness VM runs unsigned messages; this one checks the
+        // engine's real signatures and blockhash like a cluster would.
+        let svm = std::mem::replace(&mut vm.svm, LiteSVM::new());
+        vm.svm = svm.with_sigverify(true).with_blockhash_check(true);
+        vm.svm.airdrop(&to_address(&wallet), START_SOL).unwrap();
+        // Published tip accounts exist and hold lamports on a real cluster.
+        for b in TIP_ACCOUNTS {
+            vm.svm
+                .airdrop(&to_address(&Pubkey::new([b; 32])), 1_000_000_000)
+                .unwrap();
+        }
+        Self {
+            vm: RefCell::new(vm),
+            height: Cell::new(1_000),
+            landed: RefCell::new(BTreeMap::new()),
+            touched: RefCell::new(BTreeSet::from([wallet])),
+            executions: Cell::new(0),
+            submissions: Cell::new(0),
+            routes: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn slot(vm: &Vm) -> Slot {
+        Slot(vm.svm.get_sysvar::<Clock>().slot)
+    }
+
+    /// Token balances of `keys`, as transaction metadata reports them.
+    fn token_balances(vm: &Vm, keys: &[Pubkey]) -> Vec<TokenBalance> {
+        keys.iter()
+            .enumerate()
+            .filter_map(|(i, key)| {
+                let a = vm.svm.get_account(&to_address(key))?;
+                let program = to_pubkey(&a.owner);
+                if (program != TOKEN_PROGRAM && program != TOKEN_2022_PROGRAM) || a.data.len() < 165
+                {
+                    return None;
+                }
+                let mint = Pubkey::new(a.data[0..32].try_into().ok()?);
+                let owner = Pubkey::new(a.data[32..64].try_into().ok()?);
+                let amount = u64::from_le_bytes(a.data[64..72].try_into().ok()?);
+                let decimals = vm
+                    .svm
+                    .get_account(&to_address(&mint))
+                    .and_then(|m| m.data.get(44).copied())
+                    .unwrap_or(0);
+                Some(TokenBalance {
+                    account_index: u8::try_from(i).ok()?,
+                    mint,
+                    owner: Some(owner),
+                    program_id: Some(program),
+                    amount,
+                    decimals,
+                })
+            })
+            .collect()
+    }
+
+    fn execute(&self, bytes: &[u8]) -> Result<(), String> {
+        let decoded = wire::decode(bytes).map_err(|e| format!("{e:?}"))?;
+        assert!(decoded.lookups.is_empty(), "the builder uses static keys");
+        let signature = decoded.signatures[0];
+        if self.landed.borrow().contains_key(&signature) {
+            return Ok(()); // a rebroadcast of identical bytes
+        }
+        let keys = decoded.static_keys.clone();
+        let mut vm = self.vm.borrow_mut();
+        let pre_balances = keys.iter().map(|k| vm.lamports(k)).collect();
+        let pre_token_balances = Self::token_balances(&vm, &keys);
+        let (meta, failure) = match vm.svm.send_transaction(to_versioned(bytes)) {
+            Ok(meta) => (meta, None),
+            Err(failed) => (
+                failed.meta,
+                Some(TransactionFailure::Transaction(format!("{:?}", failed.err))),
+            ),
+        };
+        if failure.is_some() {
+            // LiteSVM does not commit a failed transaction; nothing landed.
+            return Err(format!("{failure:?}\n{}", meta.logs.join("\n")));
+        }
+        self.executions.set(self.executions.get() + 1);
+        let inner = meta
+            .inner_instructions
+            .iter()
+            .enumerate()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(i, list)| InnerInstructions {
+                index: u8::try_from(i).unwrap(),
+                instructions: list
+                    .iter()
+                    .map(|ii| InnerInstruction {
+                        instruction: CompiledInstruction {
+                            program_id_index: ii.instruction.program_id_index,
+                            accounts: ii.instruction.accounts.clone(),
+                            data: ii.instruction.data.clone(),
+                        },
+                        stack_height: Some(u32::from(ii.stack_height)),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let tx = ChainTransaction {
+            signature,
+            slot: Self::slot(&vm),
+            block_time: None,
+            meta: TransactionMeta {
+                failure,
+                fee: meta.fee,
+                pre_balances,
+                post_balances: keys.iter().map(|k| vm.lamports(k)).collect(),
+                pre_token_balances,
+                post_token_balances: Self::token_balances(&vm, &keys),
+                inner_instructions: Some(inner),
+                log_messages: Some(meta.logs),
+                loaded_writable: vec![],
+                loaded_readonly: vec![],
+                compute_units_consumed: Some(meta.compute_units_consumed),
+            },
+            account_keys: keys.clone(),
+            wire: decoded,
+        };
+        self.touched.borrow_mut().extend(keys);
+        self.landed.borrow_mut().insert(signature, tx);
+        Ok(())
+    }
+
+    /// One block passes.
+    fn advance(&self) {
+        self.height.set(self.height.get() + 1);
+        self.vm.borrow_mut().svm.expire_blockhash();
+    }
+
+    fn token_balance_of(&self, wallet: &Pubkey, mint: &Pubkey) -> i128 {
+        self.holdings(wallet)
+            .unwrap()
+            .tokens
+            .get(mint)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl ChainView for Chain {
+    fn block_height(&self, _: Commitment) -> Result<u64, RpcError> {
+        Ok(self.height.get())
+    }
+    fn statuses(&self, s: &[Signature]) -> Result<Vec<Option<SignatureStatus>>, RpcError> {
+        let landed = self.landed.borrow();
+        Ok(s.iter()
+            .map(|sig| {
+                landed.get(sig).map(|tx| SignatureStatus {
+                    slot: tx.slot,
+                    commitment: Some(Commitment::Finalized),
+                    failure: tx.meta.failure.clone(),
+                })
+            })
+            .collect())
+    }
+}
+
+impl Router for Chain {
+    fn submit(&self, route: RouteId, members: &[SignedMember]) -> Result<Option<String>, RpcError> {
+        self.submissions.set(self.submissions.get() + 1);
+        self.routes.borrow_mut().push(route);
+        for m in members {
+            self.execute(&m.bytes)
+                .map_err(|reason| RpcError::Transport {
+                    method: "litesvm".into(),
+                    reason,
+                })?;
+        }
+        Ok(None)
+    }
+}
+
+impl Cluster for Chain {
+    fn latest_blockhash(&self) -> Result<([u8; 32], u64), RpcError> {
+        let hash = self.vm.borrow().svm.latest_blockhash().to_bytes();
+        Ok((hash, self.height.get() + 150))
+    }
+    fn block_height(&self) -> Result<u64, RpcError> {
+        Ok(self.height.get())
+    }
+    fn simulate(&self, bytes: &[u8]) -> Result<Simulation, RpcError> {
+        let vm = self.vm.borrow();
+        let slot = Self::slot(&vm);
+        Ok(match vm.svm.simulate_transaction(to_versioned(bytes)) {
+            Ok(info) => Simulation {
+                slot,
+                failure: None,
+                logs: info.meta.logs,
+                units_consumed: Some(info.meta.compute_units_consumed),
+            },
+            Err(f) => Simulation {
+                slot,
+                failure: Some(TransactionFailure::Transaction(format!("{:?}", f.err))),
+                logs: f.meta.logs,
+                units_consumed: Some(f.meta.compute_units_consumed),
+            },
+        })
+    }
+    fn transaction(&self, s: &Signature) -> Result<Option<ChainTransaction>, RpcError> {
+        Ok(self.landed.borrow().get(s).cloned())
+    }
+    fn holdings(&self, wallet: &Pubkey) -> Result<Holdings, RpcError> {
+        let vm = self.vm.borrow();
+        let keys: Vec<Pubkey> = self.touched.borrow().iter().copied().collect();
+        let mut tokens = BTreeMap::new();
+        for b in Self::token_balances(&vm, &keys) {
+            if b.owner == Some(*wallet) && b.amount > 0 {
+                *tokens.entry(b.mint).or_insert(0i128) += i128::from(b.amount);
+            }
+        }
+        Ok(Holdings {
+            sol: i128::from(vm.lamports(wallet)),
+            tokens,
+        })
+    }
+    fn chain(&self) -> &dyn ChainView {
+        self
+    }
+    fn router(&self) -> &dyn Router {
+        self
+    }
+}
+
+fn temp(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("tool-e2e-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn recorded_mint() -> Pubkey {
+    let path = harness::fixtures_root().join("mainnet/pump/snapshot-sol-accounts.txt");
+    let list = std::fs::read_to_string(path).unwrap();
+    tool_chain_tx::pubkey_from_base58(list.lines().nth(1).unwrap().trim()).unwrap()
+}
+
+fn market(snapshot: &Snapshot, mint: Pubkey) -> MarketState {
+    let slot = Slot(snapshot.context_slot);
+    let mut s = MarketState::new(
+        GraphConfig {
+            funding_link_lamports: 1_000_000_000,
+            co_trade_link: 3,
+            snipe_window_slots: 5,
+            scalp_hold_slots: 150,
+            hold_slots: 216_000,
+            min_closed_to_classify: 2,
+        },
+        vec![WSOL_MINT],
+    );
+    for a in snapshot.accounts.values() {
+        s.apply_account(AccountRecord {
+            pubkey: a.pubkey,
+            owner: a.owner,
+            lamports: a.lamports,
+            data: a.data.clone().into(),
+            slot,
+            write_version: 1,
+            executable: false,
+        });
+    }
+    s.register_pool(
+        tool_market::pump_curve_address(&mint),
+        PoolEntry {
+            protocol: ProtocolId::PumpFun,
+            base_mint: mint,
+            quote_mint: WSOL_MINT,
+            first_seen: slot,
+        },
+    );
+    s.observe_cluster_slot(slot);
+    s
+}
+
+fn sniper(tip: u64) -> Sniper {
+    Sniper::new(SniperConfig {
+        id: StrategyId("sniper".into()),
+        mode: Mode::Live,
+        wallets: vec![WalletId(1)],
+        protocols: vec![ProtocolId::PumpFun],
+        quote_mints: vec![WSOL_MINT],
+        spend: 10_000_000,
+        daily_spend: 100_000_000,
+        min_liquidity: 1,
+        max_liquidity: None,
+        min_market_cap: None,
+        max_market_cap: None,
+        min_holders: None,
+        creator_denylist: vec![],
+        creator_allowlist: None,
+        max_creator_prior_launches: None,
+        require_no_mint_authority: true,
+        require_no_freeze_authority: true,
+        max_transfer_fee_bps: 0,
+        slippage_bps: 500,
+        fee_cap: Lamports::new(100_000),
+        tip_cap: Lamports::new(tip),
+        cooldown_slots: 0,
+        max_event_age_slots: 10,
+        max_stream_lag_slots: 5,
+        max_pending_slots: 5,
+        exit: ExitPolicy::new(vec![ExitRule::TimeStop { slots: 3 }]),
+    })
+}
+
+fn launch(slot: u64, mint: Pubkey) -> MarketEvent {
+    MarketEvent {
+        key: EventKey {
+            kind: EventKind::PoolCreated,
+            signature: Signature::new([7; 64]),
+            index: 0,
+        },
+        provenance: EventProvenance {
+            source_id: SourceId::Fixture,
+            certainty: Certainty::Confirmed,
+            slot: Slot(slot),
+            write_version: None,
+            recv_millis: 0,
+        },
+        payload: MarketPayload::PoolCreated {
+            protocol: ProtocolId::PumpFun,
+            pool: tool_market::pump_curve_address(&mint),
+            base_mint: mint,
+            quote_mint: WSOL_MINT,
+            creator: None,
+        },
+    }
+}
+
+fn engine(
+    dir: &Path,
+    snapshot: &Snapshot,
+    mint: Pubkey,
+    wallet: Pubkey,
+    tip: u64,
+) -> Engine<FileSyncer> {
+    Engine::new(EngineParts {
+        config: EngineConfig {
+            engine_id: "e2e".into(),
+            max_attempts: 1,
+            queue_ttl_slots: 50,
+            stuck_slots: 1_000,
+            fee: tool_engine::builder::FeeInputs {
+                urgency: Urgency::Normal,
+                congestion: Congestion {
+                    typical_priority_fee: Lamports::new(5_000),
+                },
+                execution_units: 200_000,
+            },
+            tip_accounts: TIP_ACCOUNTS.map(|b| Pubkey::new([b; 32])).collect(),
+            paper_balance: 1_000_000_000,
+            reconcile_every_slots: 1,
+            alert_thresholds: tool_alerts::Thresholds::default(),
+            alert_log: Some(dir.join("alerts.jsonl")),
+            audit_log: Some(dir.join("audit.jsonl")),
+            ledger_path: Some(dir.join("ledger.bin")),
+        },
+        state: market(snapshot, mint),
+        strategies: vec![StrategySlot {
+            strategy: Box::new(sniper(tip)),
+            configured: Mode::Live,
+        }],
+        limits: RiskLimits::canary(),
+        priorities: BTreeMap::new(),
+        wallets: vec![WalletSpec {
+            id: WalletId(1),
+            pubkey: wallet,
+            label: "w1".into(),
+            max_mode: Mode::Live,
+            max_queue: 4,
+        }],
+        journal: FileJournal::open(dir.join("journal.bin"), FileSyncer).unwrap(),
+        signer: Some(LocalSigner::new(
+            vec![SigningKey::from_seed(&[42; 32])],
+            RateLimit {
+                max_signatures: 10,
+                window_slots: 1_000,
+            },
+            None,
+        )),
+        format: Box::new(V0Format),
+        fees: Box::new(TieredFeePolicy::default()),
+        submission: Box::new(DefaultV1Submission),
+        gate: LiveGate::new(true, ClusterId::Devnet, dir.join("arm")),
+        metrics: Arc::new(Metrics::new()),
+    })
+}
+
+fn critical(e: &Engine<FileSyncer>) -> Vec<String> {
+    e.status()
+        .log
+        .iter()
+        .filter(|l| l.level == "critical" || l.message.contains("drift"))
+        .map(|l| l.message.clone())
+        .collect()
+}
+
+/// Settle one round trip and return the ledger's records.
+fn round_trip(tip: u64, name: &str) -> (Chain, PathBuf, Pubkey, Pubkey, String) {
+    let dir = temp(name);
+    let snapshot = Snapshot::load_file("pump", "snapshot-sol.json");
+    let mint = recorded_mint();
+    let slot = snapshot.context_slot;
+    let wallet = SigningKey::from_seed(&[42; 32]).pubkey();
+    let chain = Chain::new(&snapshot, wallet);
+    LiveGate::new(true, ClusterId::Devnet, dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    let mut e = engine(&dir, &snapshot, mint, wallet, tip);
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+
+    // Entry: decided, journaled, signed, submitted, executed by the VM.
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    assert_eq!(chain.executions.get(), 1, "{:?}", e.status().log);
+    chain.advance();
+    e.tick(Slot(slot + 2), Some(&chain));
+    let status = e.status();
+    assert_eq!(status.attempts[0].outcome, "landed_ok", "{:?}", status.log);
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+
+    let loaded = LedgerStore::scan(dir.join("ledger.bin")).unwrap();
+    assert_eq!(loaded.records.len(), 1, "the buy is in the durable ledger");
+    let buy = &loaded.records[0].effects;
+    let tokens = chain.token_balance_of(&wallet, &mint);
+    assert!(tokens > 0);
+    assert_eq!(
+        buy.tokens.get(&mint),
+        Some(&tokens),
+        "ledger units = VM units"
+    );
+    let sol_now = i128::from(chain.vm.borrow().lamports(&wallet));
+    assert_eq!(
+        i128::from(START_SOL) + buy.sol_delta,
+        sol_now,
+        "ledger SOL = VM SOL"
+    );
+    let landed_fee = chain.landed.borrow().values().next().unwrap().meta.fee;
+    assert_eq!(buy.fee, landed_fee, "fee exactly as the runtime charged it");
+    assert_eq!(buy.tips, tip, "the tip is its own entry type");
+    assert_eq!(
+        status.wallets[0].live_sol,
+        Some(sol_now),
+        "book holdings = chain holdings"
+    );
+    assert_eq!(
+        status.live_pnl.unpriced.len(),
+        1,
+        "one open position, unpriced"
+    );
+
+    // Exit by rule after three slots: sized from the live position.
+    e.on_slot(Slot(slot + 5));
+    e.tick(Slot(slot + 5), Some(&chain));
+    assert_eq!(chain.executions.get(), 2, "{:?}", e.status().log);
+    chain.advance();
+    e.tick(Slot(slot + 6), Some(&chain));
+    e.tick(Slot(slot + 7), Some(&chain));
+    let status = e.status();
+    assert!(
+        status
+            .attempts
+            .iter()
+            .filter(|a| a.outcome == "landed_ok")
+            .count()
+            == 2,
+        "{:?}",
+        status.log
+    );
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+    assert_eq!(chain.token_balance_of(&wallet, &mint), 0, "sold out");
+    assert!(status.live_pnl.unpriced.is_empty(), "position closed");
+
+    let loaded = LedgerStore::scan(dir.join("ledger.bin")).unwrap();
+    assert_eq!(loaded.records.len(), 2);
+    let sell = &loaded.records[1].effects;
+    let sol_end = i128::from(chain.vm.borrow().lamports(&wallet));
+    assert_eq!(
+        i128::from(START_SOL) + buy.sol_delta + sell.sol_delta,
+        sol_end,
+        "ledger SOL flow = VM SOL flow, to the lamport"
+    );
+    let cost = buy.trade_sol_including_wsol().unsigned_abs();
+    let proceeds = sell.trade_sol_including_wsol();
+    assert_eq!(
+        status.live_pnl.realized,
+        (proceeds - i128::try_from(cost).unwrap()).to_string(),
+        "realized = proceeds − FIFO cost"
+    );
+    assert_eq!(
+        status.live_pnl.fees,
+        (buy.fee + sell.fee).to_string(),
+        "fees are a separate line"
+    );
+    assert_eq!(status.live_pnl.tips, (buy.tips + sell.tips).to_string());
+    assert_eq!(status.wallets[0].live_sol, Some(sol_end));
+    let realized = status.live_pnl.realized.clone();
+    drop(e);
+    (chain, dir, mint, wallet, realized)
+}
+
+#[test]
+fn a_launch_is_sniped_executed_settled_reconciled_and_exited_on_a_local_chain() {
+    let (chain, _, _, _, _) = round_trip(0, "rpc");
+    assert!(
+        chain.routes.borrow().iter().all(|r| *r == RouteId::Rpc),
+        "untipped trades go to RPC"
+    );
+}
+
+#[test]
+fn a_tipped_round_trip_goes_through_the_bundle_route_and_the_tip_is_accounted_apart() {
+    let (chain, _, _, _, _) = round_trip(10_000, "bundle");
+    assert!(
+        chain
+            .routes
+            .borrow()
+            .iter()
+            .all(|r| *r == RouteId::JitoBundle),
+        "tipped trades go to the block engine"
+    );
+}
+
+#[test]
+fn a_restart_replays_the_ledger_and_re_signs_nothing() {
+    let (chain, dir, mint, wallet, realized) = round_trip(0, "restart");
+    let snapshot = Snapshot::load_file("pump", "snapshot-sol.json");
+    let slot = snapshot.context_slot;
+    let submitted = chain.submissions.get();
+
+    let mut e = engine(&dir, &snapshot, mint, wallet, 0);
+    let journal = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
+    assert_eq!(journal.torn_tail_bytes, 0);
+    let (resumed, abandoned) = e.recover(&journal.records).unwrap();
+    assert_eq!((resumed, abandoned), (0, 0), "every attempt was terminal");
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    let status = e.status();
+    assert_eq!(
+        status.live_pnl.realized, realized,
+        "realized PnL survives the restart"
+    );
+    assert!(
+        status
+            .log
+            .iter()
+            .any(|l| l.message.contains("ledger restored 2 settlements")),
+        "{:?}",
+        status.log
+    );
+    for s in 8..12 {
+        chain.advance();
+        e.tick(Slot(slot + s), Some(&chain));
+    }
+    assert_eq!(chain.submissions.get(), submitted, "nothing re-sent");
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+    let kinds: Vec<RecordKind> = FileJournal::<FileSyncer>::scan(dir.join("journal.bin"))
+        .unwrap()
+        .records
+        .iter()
+        .map(|r| r.kind)
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == RecordKind::Signed).count(),
+        2,
+        "exactly one signature per trade, before and after the restart"
+    );
+}

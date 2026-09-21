@@ -310,3 +310,79 @@ fn a_rejected_attempt_goes_straight_to_terminal() {
     assert!(j.open_attempts().is_empty());
     assert!(!j.progress(&id, 0).signed);
 }
+
+#[test]
+fn appends_after_a_torn_tail_survive_the_next_restart() {
+    // The failure this guards against: open() appending after the torn bytes,
+    // so the next restart's scan stops at them and loses everything written
+    // since, Signed records included (a re-sign hazard).
+    let dir = TempDir::new("wal-torn-then-append");
+    let path = dir.join("wal");
+    {
+        let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
+        journal
+            .append(intent(b"a"), 0, RecordKind::Planned, b"one")
+            .unwrap();
+    }
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&[7u8; 33]).unwrap();
+        file.sync_data().unwrap();
+    }
+    {
+        let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
+        assert_eq!(journal.discarded_tail_bytes(), 33);
+        journal
+            .append(intent(b"a"), 0, RecordKind::Signed, b"two")
+            .unwrap();
+        journal
+            .append(intent(b"b"), 0, RecordKind::Planned, b"three")
+            .unwrap();
+    }
+    let recovery = FileJournal::<FileSyncer>::scan(&path).unwrap();
+    assert_eq!(recovery.torn_tail_bytes, 0);
+    let seen: Vec<(u64, RecordKind)> = recovery.records.iter().map(|r| (r.seq, r.kind)).collect();
+    assert_eq!(
+        seen,
+        vec![
+            (1, RecordKind::Planned),
+            (2, RecordKind::Signed),
+            (3, RecordKind::Planned)
+        ]
+    );
+    let journal = FileJournal::open(&path, FileSyncer).unwrap();
+    assert_eq!(journal.discarded_tail_bytes(), 0);
+    assert!(journal.progress(&intent(b"a"), 0).signed);
+}
+
+#[test]
+fn corruption_before_the_tail_refuses_to_open_instead_of_truncating() {
+    let dir = TempDir::new("wal-corrupt-middle");
+    let path = dir.join("wal");
+    {
+        let mut journal = FileJournal::open(&path, FileSyncer).unwrap();
+        journal
+            .append(intent(b"a"), 0, RecordKind::Planned, b"first payload")
+            .unwrap();
+        journal
+            .append(intent(b"b"), 0, RecordKind::Planned, b"second payload")
+            .unwrap();
+    }
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[50] ^= 0xff; // inside the first record's payload
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(matches!(
+        FileJournal::<FileSyncer>::scan(&path),
+        Err(JournalError::Corrupt { offset: 0, .. })
+    ));
+    assert!(FileJournal::open(&path, FileSyncer).is_err());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "a refused open must not modify the file"
+    );
+}
