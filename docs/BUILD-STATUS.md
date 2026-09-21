@@ -77,3 +77,10 @@ tests. At takeover (`817bf46`): 490 / 0 / 5.
 | F10 | Dashboard coverage: controls (pause, resume, flatten all/per wallet, global/strategy/wallet kill, set mode, lower limits) were present; the sniper page now shows the filters in force, caps, open positions and recent skip reasons, the copy page each leader's sizing, caps and mirroring beside its copy delay stats; token page shows supply shares and token program | done |
 
 Final gate (2026-09-22): fmt, clippy `-D warnings`, 570 passed / 0 failed / 8 ignored (7 network, 1 measurement), doctests, `xtask check`, `cargo doc -D warnings`, `cargo deny`, dashboard typecheck/lint/test/build, release `engine` + `tool-api`; read-only network tests 5/5 (mainnet + devnet simulate, devnet RPC, Jito tip floor, testnet bundle parse). Report: `docs/phases/03-09-completion.md` §0.
+
+## Operational validation (2026-09-22)
+
+Procedure: [validation.md](validation.md). Results, defects fixed and the
+provider requirements that remain: [validation-report.md](validation-report.md).
+Not production-ready: no Yellowstone provider, no funded devnet/testnet run,
+no system install on a real host; funded mainnet stays disabled.
