@@ -873,6 +873,66 @@ fn a_two_wallet_bundle_is_built_charged_and_booked_per_wallet_in_paper_as_live_s
 }
 
 #[test]
+fn flatten_exits_every_paper_position_through_the_pipeline_once_and_is_audited() {
+    let dir = temp("flatten");
+    let (mut e, slot) = engine(&dir, Mode::Paper, false, None, Pubkey::new([9; 32]));
+    assert!(
+        e.command(Command::Flatten { wallet: Some(7) }, "operator")
+            .is_err(),
+        "an unknown wallet is refused"
+    );
+    e.on_market_event(&launch(slot));
+    e.tick(Slot(slot + 1), None);
+    assert_eq!(e.status().paper_pnl.unpriced.len(), 1);
+
+    let result = e
+        .command(Command::Flatten { wallet: None }, "operator")
+        .unwrap();
+    assert!(result.starts_with("1 exit intents"), "{result}");
+    let again = e
+        .command(Command::Flatten { wallet: Some(1) }, "operator")
+        .unwrap();
+    assert!(
+        again.starts_with("0 exit intents"),
+        "an exit already pending is not stacked: {again}"
+    );
+    e.tick(Slot(slot + 2), None);
+    let status = e.status();
+    assert!(
+        status.paper_pnl.unpriced.is_empty(),
+        "position closed: {:?}",
+        status.log
+    );
+    let exit = &status.attempts[0];
+    assert_eq!(
+        (exit.strategy.as_str(), exit.outcome.as_str()),
+        ("operator-flatten", "paper_complete")
+    );
+    assert_eq!(status.attempts.len(), 2, "one buy, one exit");
+    assert_eq!(status.audit.len(), 3, "refusal and both requests audited");
+    assert_eq!(
+        status
+            .audit
+            .iter()
+            .filter(|a| a.result.starts_with("refused"))
+            .count(),
+        1
+    );
+    assert!(
+        status
+            .metrics
+            .contains("tool_events_total{kind=\"flatten_requests\"} 2"),
+        "{}",
+        status.metrics
+    );
+    // Nothing left to flatten.
+    let none = e
+        .command(Command::Flatten { wallet: None }, "operator")
+        .unwrap();
+    assert!(none.starts_with("0 exit intents"), "{none}");
+}
+
+#[test]
 fn a_stream_blockhash_serves_new_attempts_without_an_rpc_round_trip() {
     let key = SigningKey::from_seed(&[42; 32]);
     let wallet = key.pubkey();

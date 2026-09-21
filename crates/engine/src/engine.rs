@@ -298,6 +298,10 @@ const MAX_OUTCOMES: usize = 10_000;
 const MAX_TRACKED_OWNERS: usize = 100_000;
 /// Blocks of validity a stream blockhash must still have to be used.
 const BLOCKHASH_MARGIN_BLOCKS: u64 = 20;
+/// Strategy id the operator's flatten exits carry.
+pub const FLATTEN_STRATEGY: &str = "operator-flatten";
+/// Guard slippage for flatten exits: getting out matters more than price.
+const FLATTEN_SLIPPAGE_BPS: u16 = 1_000;
 /// Slots after which a stream blockhash is no longer trusted without newer
 /// block meta (about 13 s).
 const BLOCKHASH_MAX_AGE_SLOTS: u64 = 32;
@@ -2899,69 +2903,131 @@ impl<S: Syncer> Engine<S> {
                 Ok("limits lowered".into())
             }
             Command::Flatten { wallet } => {
-                let slot = self.state.slot();
-                let open: Vec<(WalletId, Pubkey)> = self
-                    .live
-                    .positions
-                    .open()
-                    .filter(|(w, _)| wallet.is_none_or(|x| x == w.0))
-                    .copied()
-                    .collect();
-                let mut emitted = 0;
-                for (w, mint) in open {
-                    let Some((units, _, _)) = self.live.positions.position(w, &mint) else {
-                        continue;
-                    };
-                    let positions = Positions {
-                        book: &self.live,
-                        state: &self.state,
-                        wallets: &self.addresses,
-                    };
-                    let view = self.state.view(&positions);
-                    let Some(pool) = view.pools_for_mint(&mint).into_iter().find(|p| p.tradable)
-                    else {
-                        self.note(
-                            "warn",
-                            format!(
-                                "flatten: no tradable pool for {}",
-                                tool_chain_tx::pubkey_to_base58(&mint)
-                            ),
-                        );
-                        continue;
-                    };
-                    let Some(quote) = view.quote(
-                        &pool.pool,
-                        Side::Sell,
-                        u64::try_from(units).unwrap_or(u64::MAX),
-                        1_000,
-                    ) else {
-                        continue;
-                    };
-                    let id = StrategyId("operator-flatten".into());
-                    let mut key = mint.as_bytes().to_vec();
-                    key.extend_from_slice(&slot.0.to_le_bytes());
-                    let intent = tool_strategy::common::swap_intent(
-                        &id,
-                        w,
-                        mint,
-                        &quote,
-                        (pool.base_decimals, pool.quote_decimals),
-                        tool_strategy::common::ExecutionCaps {
-                            fee_cap: self.risk.limits().max_fee_per_tx,
-                            tip_cap: Lamports::ZERO,
-                            slippage_bps: 1_000,
-                        },
-                        tool_strategy::common::Trigger { key: &key, slot },
-                    );
-                    self.pending.push(Candidate {
-                        intent,
-                        mode: Mode::Live,
-                    });
-                    emitted += 1;
+                if let Some(x) = wallet
+                    && !self.addresses.contains_key(&WalletId(*x))
+                {
+                    return Err(CommandError::Unknown(format!("wallet {x}")));
                 }
-                Ok(format!("{emitted} exit intents queued through risk"))
+                self.metrics.incr(Counter::Flattens);
+                Ok(self.flatten(*wallet))
             }
         }
+    }
+
+    /// Exit every open position (of one wallet, or all), live and paper,
+    /// through the normal pipeline: opportunity, risk, journal and signer
+    /// treat these sells like any other. Queued entries of the wallets are
+    /// dropped, so nothing already approved is bought behind the flatten; a
+    /// position whose exit is already queued or in flight is left to it.
+    fn flatten(&mut self, wallet: Option<u32>) -> String {
+        let slot = self.state.slot();
+        let targeted = |w: WalletId| wallet.is_none_or(|x| x == w.0);
+        let mut exiting: std::collections::BTreeSet<(WalletId, Pubkey)> =
+            std::collections::BTreeSet::new();
+        let mut dropped = 0usize;
+        let ids: Vec<WalletId> = self
+            .addresses
+            .keys()
+            .copied()
+            .filter(|w| targeted(*w))
+            .collect();
+        for w in ids {
+            let mut keep = Vec::new();
+            for q in self.wallets.drain(w) {
+                if q.work.legs.iter().any(|l| l.intent.side == Side::Buy) {
+                    self.abandon(&q.work, "flattened by the operator");
+                    dropped += 1;
+                } else {
+                    exiting.extend(
+                        q.work
+                            .legs
+                            .iter()
+                            .map(|l| (l.intent.wallet, l.intent.base_mint)),
+                    );
+                    keep.push(q);
+                }
+            }
+            for q in keep.into_iter().rev() {
+                self.wallets.requeue_front(w, q);
+            }
+        }
+        for t in self.tracked.values() {
+            exiting.extend(
+                t.work
+                    .legs
+                    .iter()
+                    .filter(|l| l.intent.side == Side::Sell)
+                    .map(|l| (l.intent.wallet, l.intent.base_mint)),
+            );
+        }
+        exiting.extend(
+            self.pending
+                .iter()
+                .filter(|c| c.intent.side == Side::Sell)
+                .map(|c| (c.intent.wallet, c.intent.base_mint)),
+        );
+
+        let id = StrategyId(FLATTEN_STRATEGY.into());
+        let caps = tool_strategy::common::ExecutionCaps {
+            fee_cap: self.risk.limits().max_fee_per_tx,
+            tip_cap: Lamports::ZERO,
+            slippage_bps: FLATTEN_SLIPPAGE_BPS,
+        };
+        let mut out = Vec::new();
+        let mut notes = Vec::new();
+        for (mode, book) in [(Mode::Live, &self.live), (Mode::Paper, &self.paper)] {
+            let positions = Positions {
+                book,
+                state: &self.state,
+                wallets: &self.addresses,
+            };
+            let view = self.state.view(&positions);
+            for &(w, mint) in book.positions.open() {
+                if !targeted(w) || exiting.contains(&(w, mint)) {
+                    continue;
+                }
+                let Some(units) = book
+                    .positions
+                    .position(w, &mint)
+                    .and_then(|(units, _, _)| u64::try_from(units).ok())
+                    .filter(|u| *u > 0)
+                else {
+                    continue;
+                };
+                let b58 = tool_chain_tx::pubkey_to_base58(&mint);
+                let Some(pool) = view.pools_for_mint(&mint).into_iter().find(|p| p.tradable) else {
+                    notes.push(format!("flatten: no tradable pool for {b58}"));
+                    continue;
+                };
+                let Some(quote) = view.quote(&pool.pool, Side::Sell, units, FLATTEN_SLIPPAGE_BPS)
+                else {
+                    notes.push(format!("flatten: no quote for {b58}"));
+                    continue;
+                };
+                // Wallet and book are part of the trigger: every position is
+                // its own intent.
+                let mut key = mint.as_bytes().to_vec();
+                key.extend_from_slice(&w.0.to_le_bytes());
+                key.extend_from_slice(&slot.0.to_le_bytes());
+                key.push(u8::from(mode == Mode::Live));
+                let intent = tool_strategy::common::swap_intent(
+                    &id,
+                    w,
+                    mint,
+                    &quote,
+                    (pool.base_decimals, pool.quote_decimals),
+                    caps,
+                    tool_strategy::common::Trigger { key: &key, slot },
+                );
+                out.push(Candidate { intent, mode });
+            }
+        }
+        let emitted = out.len();
+        self.pending.extend(out);
+        for n in notes {
+            self.note("warn", n);
+        }
+        format!("{emitted} exit intents queued through risk; {dropped} queued entries dropped")
     }
 
     // ---------------------------------------------------------------- status

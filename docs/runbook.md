@@ -36,6 +36,25 @@ Verify: `tool_kill_switch_engaged == 1` (for the flag file, the signer
 refuses and the log says so), and no new `signed` records appear in
 `engine inspect --data-dir /var/lib/tool`.
 
+### Get flat (flatten)
+
+Flatten sells every open position of one wallet (or all), live and paper,
+as ordinary exits: opportunity, risk, the journal and the signer treat them
+like any other trade, so a kill switch that blocks exits blocks these too.
+
+1. Stop new entries first with `{"command":"pause"}` (exits continue). Do
+   not engage the global kill before flattening: it stops the signer, exits
+   included.
+2. `POST /api/engines/<id>/commands` with `{"command":"flatten","wallet":null}`
+   (all wallets) or `"wallet":<id>`; or the dashboard's Flatten controls.
+   The reply says how many exits were queued and how many queued entries of
+   those wallets were dropped. Exits already queued or in flight are left
+   alone rather than doubled; guard slippage is 10%.
+3. Verify: `tool_events_total{kind="flatten_requests"}` rose, the attempts
+   list shows `operator-flatten` exits landing, and the PnL page shows no
+   open positions. A position with no tradable pool is logged
+   (`flatten: no tradable pool for <mint>`) and needs a manual decision.
+
 ### Arm and disarm live trading
 
 Live needs `allow_live_trading = true`, a live-mode strategy, an unexpired

@@ -69,7 +69,7 @@ tests. At takeover (`817bf46`): 490 / 0 / 5.
 | F2 | Blockhash manager in the hot path (stream-fed `BlockhashService`, RPC fallback) | done |
 | F3 | Multi-wallet atomic bundles in the engine (co-wallet reservation, per-leg signer/settlement). Fixed on the way: opportunity refused every group spanning wallets; live and paper abandoned untipped multi-wallet groups; co-wallet deferral could livelock; bundles below the minimum tip were topped up without authorization; an expired-then-retried intent was reported rejected, so its landed retry was never exited. LiteSVM: two-wallet bundle, per-wallet settle/reconcile/exit, co-wallet deferral, expiry retry; paper/live parity | done |
 | F4 | Token facts (token program, top-holder/creator share, age) + sniper filters (+ max position, Token-2022 policy, multi-wallet entry) (filters fail closed; per-wallet exit book) | done |
-| F5 | Operator flatten command through the normal pipeline | todo |
+| F5 | Operator flatten command through the normal pipeline: live and paper books, one intent per position, queued entries dropped, pending exits not doubled, unknown wallet refused, counted; LiteSVM on-chain flatten + paper test; runbook | done |
 | F6 | Observability: simulate/risk/landing histograms, wallet health, storage gauge | todo |
 | F7 | Local validator: engine live path over real RPC (agave test validator) | todo |
 | F8 | Storage-exhaustion and wallet-contention engine tests | todo |

@@ -117,7 +117,7 @@ function render(): void {
             { class: "row" },
             button("Pause entries", () => void send({ command: "pause" }, "Pause all entries? Exits continue.")),
             button("Resume", () => void send({ command: "resume" }, "Resume entries after a pause?")),
-            button("Flatten all live positions", () => void send({ command: "flatten", wallet: null }, "Request exits for every live position? Each exit still passes risk."), true),
+            button("Flatten all positions", () => void send({ command: "flatten", wallet: null }, "Request exits for every open position, live and paper? Queued entries are dropped; each exit still passes risk."), true),
             button("GLOBAL KILL", () => void send({ command: "kill", scope: { kind: "global" } }, "Engage the global kill switch? Trading stops and it cannot be cleared remotely."), true),
           ),
         ),

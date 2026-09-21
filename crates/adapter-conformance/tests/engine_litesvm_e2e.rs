@@ -1418,6 +1418,62 @@ fn a_multi_wallet_group_waits_while_a_co_wallet_is_busy_then_runs_as_one_bundle(
 }
 
 #[test]
+fn an_operator_flatten_sells_a_live_position_on_chain_through_the_pipeline() {
+    let (dir, snapshot, mint, wallet, chain) = setup("flatten");
+    let slot = snapshot.context_slot;
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 1_000,
+        metrics: Arc::new(Metrics::new()),
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    chain.advance();
+    e.tick(Slot(slot + 2), Some(&chain));
+    assert!(chain.token_balance_of(&wallet, &mint) > 0);
+
+    let result = e
+        .command(
+            tool_engine::control::Command::Flatten { wallet: Some(1) },
+            "operator",
+        )
+        .unwrap();
+    assert!(result.starts_with("1 exit intents"), "{result}");
+    e.tick(Slot(slot + 3), Some(&chain));
+    assert_eq!(chain.executions.get(), 2, "{:?}", e.status().log);
+    chain.advance();
+    e.tick(Slot(slot + 4), Some(&chain));
+    let status = e.status();
+    assert_eq!(chain.token_balance_of(&wallet, &mint), 0, "flat on chain");
+    assert!(status.live_pnl.unpriced.is_empty(), "flat in the book");
+    let exit = status
+        .attempts
+        .iter()
+        .find(|a| a.strategy == "operator-flatten")
+        .expect("the flatten exit");
+    assert_eq!(exit.outcome, "landed_ok", "{:?}", status.log);
+    assert_eq!(signed_count(&dir), 2, "journaled and signed like any trade");
+    let ledger = LedgerStore::scan(dir.join("ledger.bin")).unwrap().records;
+    assert_eq!(ledger.len(), 2);
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(1), &wallet, &mint);
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+    assert!(
+        status.audit.iter().any(|a| a.actor == "operator"
+            && matches!(a.command, tool_engine::control::Command::Flatten { .. })),
+        "audited"
+    );
+}
+
+#[test]
 fn an_expired_attempt_retried_and_landed_is_still_exited_by_its_strategy() {
     let (dir, snapshot, mint, wallet, chain) = setup("expiry-retry");
     let slot = snapshot.context_slot;
