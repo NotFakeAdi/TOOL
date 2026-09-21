@@ -5236,12 +5236,20 @@ dependencies = [
  "solana-transaction",
  "solana-transaction-error",
  "tool-adapters",
+ "tool-alerts",
  "tool-chain-state",
  "tool-chain-tx",
  "tool-engine",
+ "tool-execution",
  "tool-fees",
+ "tool-journal",
+ "tool-ledger",
  "tool-market",
+ "tool-metrics",
+ "tool-risk",
+ "tool-rpc",
  "tool-signer",
+ "tool-strategy",
  "tool-token-safety",
  "tool-txfmt",
  "tool-types",
@@ -5482,6 +5490,7 @@ dependencies = [
 name = "tool-ledger"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "proptest",
  "serde_json",
  "thiserror 2.0.20",
