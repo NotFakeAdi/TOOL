@@ -1448,6 +1448,135 @@ fn a_multi_wallet_group_waits_while_a_co_wallet_is_busy_then_runs_as_one_bundle(
     assert_wallet_matches_chain(&chain, &ledger, WalletId(2), &w2, &mint);
 }
 
+/// A data volume that fills up: every sync from the `from`-th on fails the
+/// way a full disk does.
+#[derive(Clone)]
+struct FullDisk {
+    syncs: Arc<std::sync::atomic::AtomicU32>,
+    from: u32,
+}
+
+impl Syncer for FullDisk {
+    fn sync(&self, file: &std::fs::File) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+        let n = self.syncs.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= self.from {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "no space left on device",
+            ));
+        }
+        file.sync_data()
+    }
+}
+
+/// Run a live launch on a volume that fills at the `from`-th journal sync,
+/// then restart on a healthy volume. Returns the chain, the data directory,
+/// the failed engine's status and metrics text, and the restarted engine
+/// with what its recovery did.
+fn storage_full(
+    from: u32,
+    name: &str,
+) -> (
+    Chain,
+    PathBuf,
+    tool_engine::status::EngineStatus,
+    String,
+    Engine<FileSyncer>,
+    (usize, usize),
+) {
+    let (dir, snapshot, mint, wallet, chain) = setup(name);
+    let slot = snapshot.context_slot;
+    let metrics = Arc::new(Metrics::new());
+    let setup_for = |metrics: Arc<Metrics>| Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 1_000,
+        metrics,
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
+    };
+    let (status, text) = {
+        let mut e = engine_with(
+            setup_for(metrics.clone()),
+            FullDisk {
+                syncs: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                from,
+            },
+        );
+        e.open_live_wallet(WalletId(1), &chain).unwrap();
+        e.on_market_event(&launch(slot, mint));
+        for s in 1..4 {
+            e.tick(Slot(slot + s), Some(&chain));
+        }
+        (e.status(), metrics.render_prometheus())
+    };
+    let mut e = engine(setup_for(Arc::new(Metrics::new())));
+    let journal = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
+    assert_eq!(journal.torn_tail_bytes, 0, "the failed append left nothing");
+    let recovered = e.recover(&journal.records).unwrap();
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    for s in 4..8 {
+        chain.advance();
+        e.tick(Slot(slot + s), Some(&chain));
+    }
+    (chain, dir, status, text, e, recovered)
+}
+
+fn assert_full_disk_stopped_trading(status: &tool_engine::status::EngineStatus, text: &str) {
+    assert!(
+        status
+            .log
+            .iter()
+            .any(|l| l.level == "critical" && l.message.contains("journal append failed")),
+        "{:?}",
+        status.log
+    );
+    assert!(status.kill.contains("Engaged"), "{}", status.kill);
+    for line in ["tool_journal_ok 0", "tool_kill_switch_engaged 1"] {
+        assert!(text.contains(line), "{line} missing:\n{text}");
+    }
+}
+
+#[test]
+fn a_full_disk_before_signing_stops_trading_and_signs_nothing() {
+    let (chain, dir, status, text, e, recovered) = storage_full(1, "disk-full-plan");
+    assert_full_disk_stopped_trading(&status, &text);
+    assert_eq!(chain.submissions.get(), 0);
+    assert_eq!(signed_count(&dir), 0);
+    assert_eq!(
+        recovered,
+        (0, 0),
+        "the plan was rolled back: nothing to recover"
+    );
+    assert_eq!(chain.executions.get(), 0, "nothing ever reached the chain");
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+}
+
+#[test]
+fn a_full_disk_after_signing_never_submits_the_signed_bytes() {
+    let (chain, dir, status, text, e, recovered) = storage_full(2, "disk-full-signed");
+    assert_full_disk_stopped_trading(&status, &text);
+    assert_eq!(
+        chain.submissions.get(),
+        0,
+        "signed bytes that are not durable are never sent"
+    );
+    assert_eq!(signed_count(&dir), 0, "the signed record was rolled back");
+    assert_eq!(
+        recovered,
+        (0, 1),
+        "after restart the unsigned plan is abandoned, not resumed"
+    );
+    assert_eq!(chain.executions.get(), 0);
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+}
+
 #[test]
 fn an_operator_flatten_sells_a_live_position_on_chain_through_the_pipeline() {
     let (dir, snapshot, mint, wallet, chain) = setup("flatten");

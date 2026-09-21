@@ -134,6 +134,10 @@ pub enum JournalError {
         /// What was wrong.
         reason: &'static str,
     },
+    /// An earlier failed append could not be rolled back, so the file's tail
+    /// is unknown: nothing more is appended until a restart rescans it.
+    #[error("journal refuses appends: an earlier failed append could not be rolled back")]
+    Poisoned,
 }
 
 /// Result of scanning a journal file.
@@ -171,6 +175,7 @@ pub struct FileJournal<S: Syncer> {
     attempts: HashMap<(IntentId, u32), AttemptProgress>,
     latest: HashMap<IntentId, u32>,
     discarded_tail_bytes: u64,
+    poisoned: bool,
 }
 
 impl<S: Syncer> FileJournal<S> {
@@ -212,6 +217,7 @@ impl<S: Syncer> FileJournal<S> {
             attempts: HashMap::new(),
             latest: HashMap::new(),
             discarded_tail_bytes: recovery.torn_tail_bytes,
+            poisoned: false,
         };
         for record in &recovery.records {
             journal.admit(&record.intent_id, record.attempt, record.kind)?;
@@ -328,6 +334,9 @@ impl<S: Syncer> FileJournal<S> {
         kind: RecordKind,
         payload: &[u8],
     ) -> Result<u64, JournalError> {
+        if self.poisoned {
+            return Err(JournalError::Poisoned);
+        }
         // Check against a copy first: the view only changes once durable.
         let saved = (self.attempts.clone(), self.latest.clone());
         self.admit(&intent_id, attempt, kind)?;
@@ -349,9 +358,26 @@ impl<S: Syncer> FileJournal<S> {
         let hash = blake3::hash(&bytes);
         bytes.extend_from_slice(hash.as_bytes());
 
-        self.file.write_all(&bytes)?;
+        let committed = self.file.metadata()?.len();
         // Durability before return: the entire point of the crate.
-        self.syncer.sync(&self.file)?;
+        let written = self
+            .file
+            .write_all(&bytes)
+            .and_then(|()| self.syncer.sync(&self.file));
+        if let Err(e) = written {
+            // Nothing uncommitted may stay in the file (a full disk, a failed
+            // sync): a later append would follow it with a duplicate sequence
+            // number, or behind a torn record the next open refuses as
+            // corruption. When even the rollback fails, stop appending.
+            let rolled_back = self
+                .file
+                .set_len(committed)
+                .and_then(|()| self.syncer.sync(&self.file));
+            if rolled_back.is_err() {
+                self.poisoned = true;
+            }
+            return Err(JournalError::Io(e));
+        }
 
         self.next_seq += 1;
         self.attempts = attempts_after;

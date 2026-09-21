@@ -109,6 +109,10 @@ pub enum StoreError {
         /// What was wrong.
         reason: &'static str,
     },
+    /// An earlier failed append could not be rolled back, so the file's tail
+    /// is unknown: nothing more is appended until a restart rescans it.
+    #[error("ledger refuses appends: an earlier failed append could not be rolled back")]
+    Poisoned,
 }
 
 /// What a scan found.
@@ -129,6 +133,10 @@ pub struct LedgerStore {
     path: PathBuf,
     next_seq: u64,
     keys: HashSet<(Signature, WalletId)>,
+    poisoned: bool,
+    /// Syncs to fail before succeeding again (fault injection in tests).
+    #[cfg(test)]
+    fail_syncs: u32,
 }
 
 impl std::fmt::Debug for LedgerStore {
@@ -169,8 +177,23 @@ impl LedgerStore {
             path,
             next_seq: loaded.records.len() as u64 + 1,
             keys: loaded.records.iter().map(SettlementRecord::key).collect(),
+            poisoned: false,
+            #[cfg(test)]
+            fail_syncs: 0,
         };
         Ok((store, loaded))
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_syncs > 0 {
+            self.fail_syncs -= 1;
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "no space left on device",
+            ));
+        }
+        self.file.sync_data()
     }
 
     /// Append a record, durable before returning. Returns `false`, writing
@@ -179,6 +202,9 @@ impl LedgerStore {
     /// # Errors
     /// [`StoreError::Io`] if the write or sync failed; nothing is committed.
     pub fn append(&mut self, record: &SettlementRecord) -> Result<bool, StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned);
+        }
         if self.keys.contains(&record.key()) {
             return Ok(false);
         }
@@ -193,8 +219,19 @@ impl LedgerStore {
         bytes.extend_from_slice(&payload);
         let hash = blake3::hash(&bytes);
         bytes.extend_from_slice(hash.as_bytes());
-        self.file.write_all(&bytes)?;
-        self.file.sync_data()?;
+        let committed = self.file.metadata()?.len();
+        let written = self.file.write_all(&bytes).and_then(|()| self.sync());
+        if let Err(e) = written {
+            // Nothing uncommitted may stay in the file: a record torn by a
+            // full disk, followed by a later append, is corruption before the
+            // tail, and the next open refuses the ledger. When even the
+            // rollback fails, stop appending.
+            let rolled_back = self.file.set_len(committed).and_then(|()| self.sync());
+            if rolled_back.is_err() {
+                self.poisoned = true;
+            }
+            return Err(StoreError::Io(e));
+        }
         self.next_seq += 1;
         self.keys.insert(record.key());
         Ok(true)
@@ -491,6 +528,49 @@ mod tests {
         }
         let loaded = LedgerStore::scan(&path).unwrap();
         assert_eq!((loaded.records.len(), loaded.torn_tail_bytes), (2, 0));
+    }
+
+    #[test]
+    fn a_failed_append_is_rolled_back_and_the_next_lands_after_the_last_commit() {
+        let path = temp("rollback");
+        let (mut store, _) = LedgerStore::open(&path).unwrap();
+        assert!(
+            store
+                .append(&record(1, Side::Buy, 100, -1_000_000))
+                .unwrap()
+        );
+        let committed = std::fs::metadata(&path).unwrap().len();
+        store.fail_syncs = 1;
+        let sell = record(2, Side::Sell, -100, 1_100_000);
+        assert!(matches!(store.append(&sell), Err(StoreError::Io(_))));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            committed,
+            "nothing uncommitted stays in the file"
+        );
+        assert!(
+            store.append(&sell).unwrap(),
+            "the key was not consumed by the failed append"
+        );
+        drop(store);
+        let (_, loaded) = LedgerStore::open(&path).unwrap();
+        assert_eq!(loaded.torn_tail_bytes, 0);
+        assert_eq!(loaded.records.len(), 2, "each settlement exactly once");
+    }
+
+    #[test]
+    fn a_store_that_cannot_roll_back_refuses_further_appends() {
+        let path = temp("poisoned");
+        let (mut store, _) = LedgerStore::open(&path).unwrap();
+        store.fail_syncs = 2;
+        assert!(matches!(
+            store.append(&record(1, Side::Buy, 100, -1_000_000)),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(
+            store.append(&record(2, Side::Buy, 100, -1_000_000)),
+            Err(StoreError::Poisoned)
+        ));
     }
 
     #[test]

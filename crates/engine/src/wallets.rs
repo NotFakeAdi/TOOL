@@ -400,4 +400,26 @@ mod tests {
         assert!(!w.finished(WalletId(2), true, ""));
         assert!(w.enqueue(WalletId(2), "b2", Slot(2)).is_ok());
     }
+
+    #[test]
+    fn requeued_work_keeps_its_place_and_availability_means_idle_and_healthy() {
+        let mut w: Wallets<&str> = Wallets::new(vec![spec(1), spec(2)], 2);
+        w.enqueue(WalletId(1), "group", Slot(1)).unwrap();
+        w.enqueue(WalletId(1), "later", Slot(1)).unwrap();
+        let (wallet, queued) = w.ready().into_iter().next().unwrap();
+        assert_eq!(queued.work, "group");
+        // Waiting for a co-wallet: back at the head, ahead of later work.
+        w.requeue_front(wallet, queued);
+        assert_eq!(w.get(WalletId(1)).unwrap().queued(), 2);
+        assert_eq!(w.ready()[0].1.work, "group");
+
+        assert!(w.available(WalletId(2)));
+        w.started(WalletId(2), (IntentId::from_bytes([2; 32]), 0));
+        assert!(!w.available(WalletId(2)), "busy");
+        w.finished(WalletId(2), true, "");
+        assert!(w.available(WalletId(2)));
+        w.isolate(WalletId(2), "drift".into());
+        assert!(!w.available(WalletId(2)), "unhealthy");
+        assert!(!w.available(WalletId(9)), "unknown");
+    }
 }

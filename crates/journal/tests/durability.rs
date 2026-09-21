@@ -386,3 +386,80 @@ fn corruption_before_the_tail_refuses_to_open_instead_of_truncating() {
         "a refused open must not modify the file"
     );
 }
+
+/// Fails the first `n` syncs, then succeeds: a disk that fills up and then
+/// has room again.
+struct FailFirst {
+    remaining: std::sync::atomic::AtomicU32,
+}
+
+impl FailFirst {
+    fn new(n: u32) -> Self {
+        Self {
+            remaining: std::sync::atomic::AtomicU32::new(n),
+        }
+    }
+}
+
+impl Syncer for FailFirst {
+    fn sync(&self, file: &std::fs::File) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.remaining.load(Ordering::SeqCst) > 0 {
+            self.remaining.fetch_sub(1, Ordering::SeqCst);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "no space left on device",
+            ));
+        }
+        file.sync_data()
+    }
+}
+
+#[test]
+fn a_failed_append_leaves_nothing_in_the_file_and_the_sequence_continues() {
+    let dir = TempDir::new("wal-rollback");
+    let path = dir.join("wal");
+    {
+        let mut journal = FileJournal::open(&path, FailFirst::new(1)).unwrap();
+        journal
+            .append(intent(b"a"), 0, RecordKind::Planned, b"plan-a")
+            .expect_err("the sync fails");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            0,
+            "the uncommitted record was rolled back"
+        );
+        assert_eq!(
+            journal
+                .append(intent(b"b"), 0, RecordKind::Planned, b"plan-b")
+                .unwrap(),
+            1,
+            "no sequence number was consumed by the failed append"
+        );
+    }
+    let recovery = FileJournal::<FileSyncer>::scan(&path).unwrap();
+    assert_eq!(recovery.torn_tail_bytes, 0);
+    assert_eq!(recovery.records.len(), 1);
+    assert_eq!(recovery.records[0].intent_id, intent(b"b"));
+    assert_eq!(recovery.records[0].seq, 1);
+    // And it reopens.
+    FileJournal::open(&path, FileSyncer).unwrap();
+}
+
+#[test]
+fn a_journal_that_cannot_roll_back_refuses_further_appends() {
+    let dir = TempDir::new("wal-poisoned");
+    let spy = SpySyncer::failing();
+    let mut journal = FileJournal::open(dir.join("wal"), &spy).unwrap();
+    assert!(matches!(
+        journal.append(intent(b"a"), 0, RecordKind::Planned, b"plan"),
+        Err(JournalError::Io(_))
+    ));
+    assert!(
+        matches!(
+            journal.append(intent(b"b"), 0, RecordKind::Planned, b"plan"),
+            Err(JournalError::Poisoned)
+        ),
+        "a tail that could not be restored is never appended to"
+    );
+}
