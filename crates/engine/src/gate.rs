@@ -134,11 +134,18 @@ impl LiveGate {
         Ok(())
     }
 
-    /// Write an arm file valid for `seconds` (the operator command).
+    /// Write an arm file valid for `seconds` (the operator command). Mainnet
+    /// is refused outright in a build without `mainnet-live`: an arm file it
+    /// could never honour would only suggest otherwise.
     ///
     /// # Errors
-    /// I/O.
+    /// I/O, or mainnet in this build.
     pub fn arm(&self, now_unix: u64, seconds: u64) -> std::io::Result<()> {
+        if self.cluster == Cluster::Mainnet && !cfg!(feature = "mainnet-live") {
+            return Err(std::io::Error::other(
+                "mainnet cannot be armed: this build does not include the mainnet-live feature",
+            ));
+        }
         std::fs::write(
             &self.arm_file,
             format!(
@@ -194,7 +201,10 @@ mod tests {
     fn mainnet_is_refused_even_when_armed_and_allowed() {
         let p = path("mainnet");
         let gate = LiveGate::new(true, Cluster::from_genesis(MAINNET_GENESIS), &p);
-        gate.arm(0, 1_000).unwrap();
+        assert!(gate.arm(0, 1_000).is_err(), "arming mainnet is refused");
+        assert!(!p.exists(), "and writes nothing");
+        // An arm file written by hand (or left from elsewhere) changes nothing.
+        std::fs::write(&p, "ARM mainnet 1000\n").unwrap();
         assert_eq!(gate.check(1), Err(GateRefusal::MainnetDisabled));
         gate.disarm().unwrap();
     }

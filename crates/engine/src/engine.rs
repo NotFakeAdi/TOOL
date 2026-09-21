@@ -1630,10 +1630,12 @@ impl<S: Syncer> Engine<S> {
             self.transport_errors.push_back(slot);
             return self.abandon(work, "blockhash unavailable");
         };
+        let start = Instant::now();
         let built = match self.build(wallet, work, blockhash) {
             Ok(b) => b,
             Err(e) => return self.abandon(work, &format!("build: {e}")),
         };
+        self.metrics.record(Stage::Build, elapsed(start));
         let id = work.legs[0].intent.intent_id;
         let planned = records::planned(
             RouteId::Rpc,

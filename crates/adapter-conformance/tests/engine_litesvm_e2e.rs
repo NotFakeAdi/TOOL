@@ -72,6 +72,22 @@ struct Chain {
     /// is any later send of the same signatures: a dropped transaction.
     drop_next: Cell<bool>,
     dropped: RefCell<BTreeSet<Signature>>,
+    /// While set, submission, status and transaction reads fail as an
+    /// unreachable RPC endpoint does (blockhash reads still work: a partial
+    /// outage, the kind that strands a signed transaction).
+    down: Cell<bool>,
+}
+
+impl Chain {
+    fn outage(&self, method: &str) -> Result<(), RpcError> {
+        if self.down.get() {
+            return Err(RpcError::Transport {
+                method: method.into(),
+                reason: "injected outage".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Chain {
@@ -98,6 +114,7 @@ impl Chain {
             routes: RefCell::new(Vec::new()),
             drop_next: Cell::new(false),
             dropped: RefCell::new(BTreeSet::new()),
+            down: Cell::new(false),
         }
     }
 
@@ -236,9 +253,11 @@ impl Chain {
 
 impl ChainView for Chain {
     fn block_height(&self, _: Commitment) -> Result<u64, RpcError> {
+        self.outage("getBlockHeight")?;
         Ok(self.height.get())
     }
     fn statuses(&self, s: &[Signature]) -> Result<Vec<Option<SignatureStatus>>, RpcError> {
+        self.outage("getSignatureStatuses")?;
         let landed = self.landed.borrow();
         Ok(s.iter()
             .map(|sig| {
@@ -254,6 +273,7 @@ impl ChainView for Chain {
 
 impl Router for Chain {
     fn submit(&self, route: RouteId, members: &[SignedMember]) -> Result<Option<String>, RpcError> {
+        self.outage("litesvm submit")?;
         self.submissions.set(self.submissions.get() + 1);
         self.routes.borrow_mut().push(route);
         if self.drop_next.replace(false) {
@@ -302,6 +322,7 @@ impl Cluster for Chain {
         })
     }
     fn transaction(&self, s: &Signature) -> Result<Option<ChainTransaction>, RpcError> {
+        self.outage("getTransaction")?;
         Ok(self.landed.borrow().get(s).cloned())
     }
     fn holdings_at(&self, wallet: &Pubkey) -> Result<(Holdings, Option<Slot>), RpcError> {
@@ -1689,6 +1710,101 @@ fn an_operator_flatten_sells_a_live_position_on_chain_through_the_pipeline() {
             && matches!(a.command, tool_engine::control::Command::Flatten { .. })),
         "audited"
     );
+}
+
+#[test]
+fn an_rpc_outage_across_submission_and_confirmation_resends_the_same_bytes_and_settles_once() {
+    let (dir, snapshot, mint, wallet, chain) = setup("rpc-outage");
+    let slot = snapshot.context_slot;
+    let metrics = Arc::new(Metrics::new());
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 1_000,
+        metrics: metrics.clone(),
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+
+    // The endpoint fails the send: the signed transaction is journaled and
+    // tracked, not lost and not re-signed.
+    chain.down.set(true);
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    assert_eq!(chain.executions.get(), 0);
+    assert_eq!(signed_count(&dir), 1, "{:?}", e.status().log);
+    // Status reads fail too for a while: nothing terminal, nothing re-signed.
+    for s in 2..5 {
+        e.tick(Slot(slot + s), Some(&chain));
+    }
+    assert_eq!(
+        e.status().attempts.len(),
+        0,
+        "no outcome decided while blind"
+    );
+    assert!(
+        metrics.counter(tool_metrics::Counter::TransportErrors) >= 3,
+        "the outage is counted"
+    );
+
+    // The endpoint returns: the same bytes are resent, land and settle once.
+    chain.down.set(false);
+    e.tick(Slot(slot + 5), Some(&chain));
+    assert_eq!(chain.executions.get(), 1, "{:?}", e.status().log);
+    chain.advance();
+    e.tick(Slot(slot + 6), Some(&chain));
+    let status = e.status();
+    assert_eq!(status.attempts.len(), 1);
+    assert_eq!(status.attempts[0].outcome, "landed_ok", "{:?}", status.log);
+    assert_eq!(signed_count(&dir), 1, "never signed again");
+    let ledger = LedgerStore::scan(dir.join("ledger.bin")).unwrap().records;
+    assert_eq!(ledger.len(), 1);
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(1), &wallet, &mint);
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+}
+
+#[test]
+fn a_duplicated_launch_event_produces_one_trade() {
+    let (dir, snapshot, mint, wallet, chain) = setup("duplicate-event");
+    let slot = snapshot.context_slot;
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 1_000,
+        metrics: Arc::new(Metrics::new()),
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    // Redelivery before and after the first decision (stream reconnect).
+    e.on_market_event(&launch(slot, mint));
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    e.on_market_event(&launch(slot, mint));
+    chain.advance();
+    e.tick(Slot(slot + 2), Some(&chain));
+    e.tick(Slot(slot + 3), Some(&chain));
+    assert_eq!(chain.executions.get(), 1, "one trade");
+    assert_eq!(signed_count(&dir), 1);
+    assert_eq!(
+        LedgerStore::scan(dir.join("ledger.bin"))
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
 }
 
 #[test]
