@@ -105,12 +105,14 @@
       ]
     },
     {
-      "id": 12, "type": "timeseries", "title": "Wallet drift and balance",
+      "id": 12, "type": "timeseries", "title": "Wallet drift, balance and health",
       "gridPos": { "x": 0, "y": 28, "w": 24, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
         { "refId": "A", "expr": "tool_wallet_drift", "legendFormat": "drift {{wallet}}" },
-        { "refId": "B", "expr": "tool_wallet_balance_lamports", "legendFormat": "balance {{wallet}}" }
+        { "refId": "B", "expr": "tool_wallet_balance_lamports", "legendFormat": "balance {{wallet}}" },
+        { "refId": "C", "expr": "tool_wallet_healthy", "legendFormat": "healthy {{wallet}}" },
+        { "refId": "D", "expr": "tool_wallet_queued", "legendFormat": "queued {{wallet}}" }
       ]
     },
     {

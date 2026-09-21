@@ -5,7 +5,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use tool_bus::Bus;
 use tool_chain_state::AccountRecord;
@@ -15,7 +16,7 @@ use tool_fees::{Congestion, TieredFeePolicy, Urgency};
 use tool_ingest::{DataSource, IngestEvent};
 use tool_journal::{FileJournal, FileSyncer, Syncer};
 use tool_market::state::MarketState;
-use tool_metrics::Metrics;
+use tool_metrics::{Metrics, Stage};
 use tool_rpc::{Commitment, HttpTransport, SolanaRpc};
 use tool_signer::{Keystore, LocalSigner, RateLimit};
 use tool_txfmt::V0Format;
@@ -465,6 +466,71 @@ pub fn handle_command<S: Syncer>(engine: &mut Engine<S>, payload: &[u8]) -> Comm
     }
 }
 
+/// Share of a filesystem in use, in bps. `None` for an empty filesystem.
+fn used_bps(space: tool_storage_guard::DiskSpace) -> Option<u16> {
+    if space.size == 0 {
+        return None;
+    }
+    let used = space.size.saturating_sub(space.available);
+    u16::try_from(u128::from(used) * 10_000 / u128::from(space.size)).ok()
+}
+
+/// Measures the data volume off the event loop (one `df` per interval) and
+/// keeps the last reading for the engine's health; stops when dropped.
+struct DiskWatch {
+    used_bps: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+/// Stored while nothing could be measured.
+const DISK_UNMEASURED: u32 = u32::MAX;
+/// Seconds between measurements.
+const DISK_EVERY_SECS: u32 = 30;
+
+impl DiskWatch {
+    fn start(dir: PathBuf) -> Self {
+        let used = Arc::new(AtomicU32::new(DISK_UNMEASURED));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reading, stopped) = (used.clone(), stop.clone());
+        let spawned = std::thread::Builder::new()
+            .name("disk-watch".into())
+            .spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let bps = tool_storage_guard::disk_space(&dir)
+                        .ok()
+                        .and_then(used_bps)
+                        .map_or(DISK_UNMEASURED, u32::from);
+                    reading.store(bps, Ordering::Relaxed);
+                    // Short sleeps, so a stop is noticed within a second.
+                    for _ in 0..DISK_EVERY_SECS {
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            // Unmeasured, which the engine reports as such.
+            stop.store(true, Ordering::Relaxed);
+        }
+        Self {
+            used_bps: used,
+            stop,
+        }
+    }
+
+    fn reading(&self) -> Option<u16> {
+        u16::try_from(self.used_bps.load(Ordering::Relaxed)).ok()
+    }
+}
+
+impl Drop for DiskWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Run until the source ends or `stop` resolves.
 ///
 /// # Errors
@@ -493,6 +559,7 @@ pub async fn run<D: DataSource>(
         ),
         None => None,
     };
+    let disk = DiskWatch::start(started.data_dir.clone());
     let mut status_timer = tokio::time::interval(Duration::from_millis(1_000));
     let mut tick_timer = tokio::time::interval(Duration::from_millis(400));
     tokio::pin!(stop);
@@ -507,7 +574,13 @@ pub async fn run<D: DataSource>(
                 match next {
                     Ok(Some(event)) => {
                         events += 1;
-                        if let Some(slot) = apply(&mut started.engine, event)
+                        let handed = Instant::now();
+                        let applied = apply(&mut started.engine, event);
+                        started.metrics.record(
+                            Stage::Dispatch,
+                            u64::try_from(handed.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        if let Some(slot) = applied
                             && slot > last_tick
                         {
                             last_tick = slot;
@@ -531,6 +604,7 @@ pub async fn run<D: DataSource>(
                 started.engine.tick(started.engine.state.slot(), started.cluster.as_ref().map(|c| c as &dyn Cluster));
             }
             _ = status_timer.tick() => {
+                started.engine.set_disk_used_bps(disk.reading());
                 if let Some(b) = &bus
                     && let Ok(json) = serde_json::to_vec(&started.engine.status())
                 {
@@ -610,4 +684,33 @@ pub fn load_config(path: &Path) -> Result<Config, RunError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| RunError::Config(format!("{}: {e}", path.display())))?;
     Config::load_str(&text).map_err(|e| RunError::Config(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tool_storage_guard::DiskSpace;
+
+    #[test]
+    fn used_share_is_taken_from_available_and_size() {
+        let at = |available, size| used_bps(DiskSpace { available, size });
+        assert_eq!(at(25, 100), Some(7_500));
+        assert_eq!(at(0, 100), Some(10_000));
+        assert_eq!(at(100, 100), Some(0));
+        assert_eq!(at(100, 0), None, "nothing to measure against");
+    }
+
+    #[test]
+    fn the_disk_watch_measures_the_data_volume_off_the_event_loop() {
+        let watch = DiskWatch::start(std::env::temp_dir());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watch.reading().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bps = watch.reading().expect("measured with df");
+        assert!(bps <= 10_000);
+        let missing = DiskWatch::start(PathBuf::from("/nonexistent/tool-data"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(missing.reading(), None, "unmeasured stays unmeasured");
+    }
 }

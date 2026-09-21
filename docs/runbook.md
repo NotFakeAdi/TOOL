@@ -209,6 +209,23 @@ The data volume is over 85%. The journal and ledger must be able to grow:
 free space (old backups, logs), then move backups off-host. At 100% the
 journal fails and the kill switch engages.
 
+### ToolDiskUnmeasured
+
+The engine measures its data directory's filesystem with `df` every 30 s
+off the event loop; `tool_disk_used_bps` is -1 when that fails. Check that
+`df -B1 --output=avail,size /var/lib/tool` runs as the `tool` user and that
+the data directory exists. Until it is measured, ToolDiskHigh cannot fire.
+
+### ToolWalletUnhealthy
+
+`tool_wallet_healthy{wallet="N"}` is 0: the wallet was isolated (repeated
+failures, an unreadable landed transaction, reconciliation drift) or
+killed. It starts nothing until a person looks. Read the engine log for
+the reason (`wallet N isolated`, `wallet N halted: drift`, `landed transaction
+... unreadable`, `ledger could not account`), compare `engine inspect` with the
+chain, and restart the engine once the cause is understood; isolation does
+not clear itself.
+
 ### ToolEngineAlertsFiring
 
 The engine's own alert rules report firing alerts (below). Read

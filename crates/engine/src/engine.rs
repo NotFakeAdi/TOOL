@@ -187,6 +187,8 @@ struct Tracked {
     tip: u64,
     awaiting_tx_rounds: u32,
     outcome: Option<Outcome>,
+    /// The first landed status was seen (and its latency recorded).
+    landed_seen: bool,
 }
 
 struct JournalView<'a, S: Syncer> {
@@ -1898,6 +1900,7 @@ impl<S: Syncer> Engine<S> {
                 tip: 0,
                 awaiting_tx_rounds: 0,
                 outcome: None,
+                landed_seen: false,
             },
         );
     }
@@ -2133,6 +2136,7 @@ impl<S: Syncer> Engine<S> {
                 tip,
                 awaiting_tx_rounds: 0,
                 outcome: None,
+                landed_seen: false,
             },
         );
     }
@@ -2154,6 +2158,10 @@ impl<S: Syncer> Engine<S> {
                     .step(cluster.chain(), cluster.router(), self.submission.as_ref())
                 {
                     Step::Terminal(outcome) => {
+                        if !t.landed_seen && !matches!(outcome, Outcome::Expired) {
+                            t.landed_seen = true;
+                            self.metrics.record(Stage::Land, elapsed(t.started));
+                        }
                         self.metrics.record(Stage::Confirm, elapsed(t.started));
                         let payload = records::terminal(&TerminalRecord::Outcome(outcome.clone()));
                         t.outcome = Some(outcome);
@@ -2161,12 +2169,18 @@ impl<S: Syncer> Engine<S> {
                         self.journal_append(id, attempt, RecordKind::Terminal, &payload);
                     }
                     Step::Continue { reason, .. } => {
-                        if matches!(
-                            reason,
-                            tool_execution::lifecycle::Stalled::ChainUnavailable(_)
-                        ) {
-                            self.transport_errors.push_back(slot);
-                            self.metrics.incr(Counter::TransportErrors);
+                        match reason {
+                            tool_execution::lifecycle::Stalled::ChainUnavailable(_) => {
+                                self.transport_errors.push_back(slot);
+                                self.metrics.incr(Counter::TransportErrors);
+                            }
+                            tool_execution::lifecycle::Stalled::AwaitingCommitment
+                                if !t.landed_seen =>
+                            {
+                                t.landed_seen = true;
+                                self.metrics.record(Stage::Land, elapsed(t.started));
+                            }
+                            _ => {}
                         }
                         continue;
                     }
@@ -2338,8 +2352,13 @@ impl<S: Syncer> Engine<S> {
                 day: self.day(),
             },
         );
-        self.wallets
-            .finished(t.wallet, success, &format!("{outcome:?}"));
+        let mut isolated = Vec::new();
+        if self
+            .wallets
+            .finished(t.wallet, success, &format!("{outcome:?}"))
+        {
+            isolated.push(t.wallet);
+        }
         let mut co: Vec<WalletId> = t
             .settle_legs
             .iter()
@@ -2349,7 +2368,15 @@ impl<S: Syncer> Engine<S> {
         co.sort_unstable();
         co.dedup();
         for w in co {
-            self.wallets.finished(w, success, &format!("{outcome:?}"));
+            if self.wallets.finished(w, success, &format!("{outcome:?}")) {
+                isolated.push(w);
+            }
+        }
+        for w in isolated {
+            self.note(
+                "critical",
+                format!("wallet {} isolated: repeated failed attempts", w.0),
+            );
         }
         if t.work.legs.is_empty() {
             self.note(
@@ -2404,6 +2431,7 @@ impl<S: Syncer> Engine<S> {
             slot,
             Some(t.attempt.members[0].signature),
         );
+        self.metrics.add(Counter::TipLamports, tip_paid);
         let retry =
             matches!(outcome, Outcome::Expired) && t.work.attempt + 1 < self.config.max_attempts;
         // An intent is rejected once no attempt of it is left: a retried
@@ -2594,6 +2622,23 @@ impl<S: Syncer> Engine<S> {
             "tool_land_rate_bps",
             health.land_rate.map_or(-1, |(bps, _)| i128::from(bps)),
         );
+        // Per wallet actor: healthy (1) or isolated/killed (0), an attempt
+        // in flight, and queued work.
+        for a in self.wallets.iter() {
+            let label = format!("{{wallet=\"{}\"}}", a.spec.id.0);
+            self.metrics.gauge(
+                &format!("tool_wallet_healthy{label}"),
+                i128::from(a.health == crate::wallets::WalletHealth::Healthy),
+            );
+            self.metrics.gauge(
+                &format!("tool_wallet_inflight{label}"),
+                i128::from(a.inflight.is_some()),
+            );
+            self.metrics.gauge(
+                &format!("tool_wallet_queued{label}"),
+                i128::try_from(a.queued()).unwrap_or(i128::MAX),
+            );
+        }
     }
 
     fn global_kill(&self) -> KillState {
@@ -2709,6 +2754,7 @@ impl<S: Syncer> Engine<S> {
                     tip: 0,
                     awaiting_tx_rounds: 0,
                     outcome: None,
+                    landed_seen: false,
                 },
             );
         }
@@ -2763,6 +2809,7 @@ impl<S: Syncer> Engine<S> {
                         tip: 0,
                         awaiting_tx_rounds: 0,
                         outcome: Some(outcome),
+                        landed_seen: true,
                     },
                 );
             }

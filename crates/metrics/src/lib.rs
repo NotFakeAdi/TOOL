@@ -19,7 +19,7 @@ pub enum Stage {
     Decode,
     /// Decoded protobuf to normalized `IngestEvent`.
     Normalize,
-    /// Normalized event handed to a consumer.
+    /// Normalized event handed to, and applied by, its consumer.
     Dispatch,
     /// Applying an account update to chain state.
     StateApply,
@@ -216,6 +216,8 @@ pub struct StageSnapshot {
     pub p50_nanos: u64,
     /// 90th percentile, nanoseconds.
     pub p90_nanos: u64,
+    /// 95th percentile, nanoseconds.
+    pub p95_nanos: u64,
     /// 99th percentile, nanoseconds.
     pub p99_nanos: u64,
     /// Highest observation, nanoseconds.
@@ -323,6 +325,7 @@ impl Metrics {
             count: guard.len(),
             p50_nanos: guard.value_at_quantile(0.50),
             p90_nanos: guard.value_at_quantile(0.90),
+            p95_nanos: guard.value_at_quantile(0.95),
             p99_nanos: guard.value_at_quantile(0.99),
             max_nanos: guard.max(),
         })
@@ -350,6 +353,7 @@ impl Metrics {
             for (quantile, value) in [
                 ("0.5", snapshot.p50_nanos),
                 ("0.9", snapshot.p90_nanos),
+                ("0.95", snapshot.p95_nanos),
                 ("0.99", snapshot.p99_nanos),
             ] {
                 out.push_str(&format!(
@@ -416,7 +420,8 @@ mod tests {
         let snapshot = metrics.snapshot(Stage::Decode).expect("observations exist");
         assert_eq!(snapshot.count, 1_000);
         assert!(snapshot.p50_nanos <= snapshot.p90_nanos);
-        assert!(snapshot.p90_nanos <= snapshot.p99_nanos);
+        assert!(snapshot.p90_nanos <= snapshot.p95_nanos);
+        assert!(snapshot.p95_nanos <= snapshot.p99_nanos);
         assert!(snapshot.p99_nanos <= snapshot.max_nanos);
         // p50 of 1..1000 microseconds should sit near 500us, within the
         // histogram's 3-significant-figure precision.

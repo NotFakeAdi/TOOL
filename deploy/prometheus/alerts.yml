@@ -115,6 +115,22 @@ groups:
           summary: "data volume {{ $value }} bps used"
           runbook: "docs/runbook.md#tooldiskhigh"
 
+      - alert: ToolDiskUnmeasured
+        expr: tool_disk_used_bps < 0
+        for: 10m
+        labels: { severity: degraded }
+        annotations:
+          summary: "the engine cannot measure its data volume"
+          runbook: "docs/runbook.md#tooldiskunmeasured"
+
+      - alert: ToolWalletUnhealthy
+        expr: min(tool_wallet_healthy) == 0
+        for: 1m
+        labels: { severity: degraded }
+        annotations:
+          summary: "a trading wallet is isolated or killed"
+          runbook: "docs/runbook.md#toolwalletunhealthy"
+
       - alert: ToolEngineAlertsFiring
         expr: tool_alerts_firing > 0
         for: 5m

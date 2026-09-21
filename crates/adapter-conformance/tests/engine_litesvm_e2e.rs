@@ -754,6 +754,37 @@ fn a_tipped_round_trip_goes_through_the_bundle_route_and_the_tip_is_accounted_ap
             .all(|r| *r == RouteId::JitoBundle),
         "tipped trades go to the block engine"
     );
+    // The hot path's stages are measured, landing and tips included.
+    for stage in [
+        tool_metrics::Stage::Strategy,
+        tool_metrics::Stage::Opportunity,
+        tool_metrics::Stage::Risk,
+        tool_metrics::Stage::Build,
+        tool_metrics::Stage::Journal,
+        tool_metrics::Stage::Sign,
+        tool_metrics::Stage::Submit,
+        tool_metrics::Stage::Land,
+        tool_metrics::Stage::Confirm,
+    ] {
+        let s = done
+            .metrics
+            .snapshot(stage)
+            .unwrap_or_else(|| panic!("{} not measured", stage.name()));
+        assert!(s.p50_nanos <= s.p95_nanos && s.p95_nanos <= s.p99_nanos);
+    }
+    assert_eq!(
+        done.metrics.counter(tool_metrics::Counter::TipLamports),
+        20_000,
+        "two tipped trades, as the ledger records them"
+    );
+    let text = done.metrics.render_prometheus();
+    for line in [
+        "tool_wallet_healthy{wallet=\"1\"} 1",
+        "tool_wallet_inflight{wallet=\"1\"} 0",
+        "quantile=\"0.95\"",
+    ] {
+        assert!(text.contains(line), "{line} missing:\n{text}");
+    }
 }
 
 #[test]
