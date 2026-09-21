@@ -115,7 +115,7 @@ impl PoolSnapshot {
         }
     }
 
-    /// The direction a [`Side`] means for this pool, using the shared
+    /// The direction a [`Side`](tool_types::Side) means for this pool, using the shared
     /// orientation rule: buying takes the quote asset in.
     #[must_use]
     pub fn direction_for_side(&self, side: tool_types::Side) -> TradeDirection {

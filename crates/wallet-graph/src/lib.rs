@@ -16,7 +16,7 @@
 //!   (a funding edge, or repeated same-slot co-trading). A cluster carries
 //!   the evidence that formed it.
 //!
-//! [`score`] ranks wallets deterministically from these facts alone and
+//! [`score`](mod@score) ranks wallets deterministically from these facts alone and
 //! renders every component in plain English.
 
 pub mod score;

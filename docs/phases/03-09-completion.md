@@ -14,6 +14,39 @@ with evidence named; **PARTIAL** = part demonstrated, rest named;
 
 ---
 
+## 0. Final run addendum (2026-09-22, `e5660b3..HEAD`)
+
+Checkpoints F1–F10 are tracked in [BUILD-STATUS.md](../BUILD-STATUS.md).
+Defects found and fixed in this run, each with a regression test:
+
+| Defect | Effect before the fix | Test |
+|---|---|---|
+| Opportunity refused every atomic group spanning wallets | multi-wallet bundles could never execute | `a_group_may_span_wallets_and_its_entries_do_not_stack` |
+| Untipped multi-wallet groups built as one transaction | live and paper abandoned them ("legs for different wallets") | `a_two_wallet_bundle_*` (LiteSVM, pipeline) |
+| Co-wallet deferral waited on every co-wallet with queued work | two groups over the same wallets deferred each other until expiry | claim-based deferral; `a_multi_wallet_group_waits_while_a_co_wallet_is_busy_*` |
+| Bundle path raised a zero tip to the 1 000-lamport minimum | a tip the intent never authorized and risk never reserved | bundles below the minimum are refused; config validation |
+| An expired, retried attempt was reported rejected | its landed retry's position was never exited by rule | `an_expired_attempt_retried_and_landed_is_still_exited_by_its_strategy` (fails without the fix) |
+| Flatten covered the live book only, one intent id per mint | paper positions could not be flattened; a second wallet's exit was dropped as a duplicate | `flatten_exits_every_paper_position_*`, LiteSVM on-chain flatten |
+| Failed journal/ledger append left bytes in the file | duplicate sequence numbers, or a torn record before the tail that makes the file unopenable | journal and ledger rollback tests; LiteSVM full-disk tests |
+| The running engine never measured its data volume | `tool_disk_used_bps` stayed -1: ToolDiskHigh could not fire | disk watch tests |
+| Wallet graph got `market_cap: None` on every swap | median entry market cap always unknown | recorded mainnet buy test |
+| Four broken intra-doc links | `cargo doc -D warnings` failed | gate |
+
+Added: sniper `multi_wallet_bundle`, holder/creator concentration, token
+age, Token-2022 policy and open-position filters (all fail closed);
+per-wallet exit book; token facts for holder and creator shares; land and
+dispatch stages, p95, tip counter, wallet health gauges and two alerts;
+strategy settings on the dashboard.
+
+**Final gate (HEAD of this run)**: fmt, clippy `-D warnings`, 570 tests
+passed / 0 failed / 8 ignored (7 network, 1 measurement), doctests,
+`xtask check`, `cargo doc -D warnings`, `cargo deny`, dashboard
+(typecheck, lint, 7 tests, build), release builds of `engine` and
+`tool-api`. Read-only network tests run this session: mainnet simulate,
+devnet simulate, devnet RPC, Jito tip floor, testnet bundle parse — 5/5.
+
+---
+
 ## 1. Files changed
 
 `git diff --stat 817bf46..HEAD` (before this report): 71 files, +7 344 / −349.
@@ -82,7 +115,7 @@ cargo run -p xtask -- region api.mainnet-beta.solana.com:443 api.devnet.solana.c
 
 | Suite | Passed | Failed | Ignored | Notes |
 |---|---|---|---|---|
-| `cargo test --workspace --all-targets` (74 binaries) | 537 | 0 | 7 | All 7 ignored are network tests. At takeover: 490 / 0 / 5. |
+| `cargo test --workspace --all-targets` (74 binaries), final run | 570 | 0 | 8 | 7 network tests and 1 measurement test. First report: 537 / 0 / 7. At takeover: 490 / 0 / 5. |
 | Doc tests | ok | 0 | – | |
 | clippy `-D warnings`, fmt | ok | – | – | |
 | `xtask check` | ok | – | – | 121 dependency edges; 158 files vocabulary; 15 alerts consistent; 2 230 files secret-scanned |
@@ -201,10 +234,9 @@ Mainnet live trading stays **off**:
   The on-chain guard refused, which is correct, but such curves are hostile
   to a 5% guard. A strategy-level filter for mayhem curves is not
   implemented.
-- **Holdings after a crash** that lands a transaction before its settlement
-  is recorded. Holdings are re-read from chain at start, and re-settling
-  that transaction would double-apply it to holdings. Drift detection then
-  halts the wallet (fail-safe), but it needs a person.
+- ~~Holdings after a crash~~ between landing and settlement: fixed in the
+  final run (holdings read with a context slot; a transaction at or before
+  it settles positions only). LiteSVM crash test after the terminal record.
 - **Backtest fidelity** models decisions and costs only; the caveats travel
   with every report.
 - **fallback-v1** gives up the block engine's privacy for single-transaction
@@ -212,7 +244,14 @@ Mainnet live trading stays **off**:
 - **Token-2022 transfer fees** are not decoded into their own ledger line.
 - **No engine latency histograms** from production: the stages are
   instrumented (`tool_stage_latency_nanos`) but were never measured under a
-  live feed.
+  live feed. Local compute costs are in §7.
+- **Local validator** (agave `solana-test-validator`) was not installed:
+  that means downloading and running a third-party release, not authorized
+  in this run. LiteSVM runs the dumped pump program with signature and
+  blockhash checks instead.
+- **Top-holder share** excludes the token's registered pools only; an AMM
+  whose vault owner is a shared authority (Raydium AMM v4) counts that
+  authority as a holder.
 - **Deployment** assets are tested for consistency and parse, not run on a
   real systemd host.
 
@@ -260,6 +299,25 @@ Mainnet live trading stays **off**:
 - **Build and test**: clean workspace build about 63 s. The full test suite
   takes seconds; the longest binaries are about 6 s (corpus conversion,
   LiteSVM).
+- **Engine stage costs** (final run; release build; AMD Ryzen 5 7600X,
+  WSL2; 25 live round trips on the LiteSVM chain, half tipped;
+  `hot_path_stage_costs`). No network anywhere: `submit` includes LiteSVM
+  executing the transaction, `journal` is an fdatasync on the WSL ext4
+  disk, and `land`/`confirm` are tick scheduling in the test, not landing.
+
+  | stage | count | p50 µs | p95 µs | p99 µs |
+  |---|---|---|---|---|
+  | risk | 50 | 1.4 | 5.9 | 7.4 |
+  | strategy | 150 | 4.2 | 57.4 | 70.1 |
+  | opportunity (incl. risk) | 50 | 25.9 | 35.7 | 48.8 |
+  | sign (revalidation + ed25519) | 50 | 36.7 | 58.6 | 61.2 |
+  | build | 74 | 144.1 | 182.0 | 210.2 |
+  | journal (fdatasync) | 200 | 804.4 | 1 424.4 | 1 771.5 |
+  | submit (LiteSVM executes) | 50 | 777.2 | 1 291.3 | 2 922.5 |
+
+- **Ingest stages** (`latency_baseline`, release, 200 000 synthetic
+  updates): normalize p50 81 ns / p95 587 ns / p99 831 ns; dispatch p50
+  61 ns / p95 111 ns / p99 446 ns; state apply p50 61 ns / p99 132 ns.
 - **Not measured**: per-stage engine latency under a live feed (no provider).
 
 ## 8. Next-phase prerequisites (operator)

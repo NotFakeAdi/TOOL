@@ -1,7 +1,7 @@
 //! The bundler: turns approved legs into submittable bundles.
 //!
 //! Independent of strategy code: it sees message drafts, payers and caps,
-//! never why a trade exists. Policies ([`TipPolicy`], [`SubmissionPolicy`],
+//! never why a trade exists. Policies ([`TipPolicy`](crate::TipPolicy), [`SubmissionPolicy`](crate::SubmissionPolicy),
 //! the planner) choose tactics; this module holds the invariants no tactic
 //! may break, and fails closed when one would be:
 //!

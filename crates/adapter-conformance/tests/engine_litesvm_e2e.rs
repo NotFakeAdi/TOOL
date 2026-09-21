@@ -1577,6 +1577,64 @@ fn a_full_disk_after_signing_never_submits_the_signed_bytes() {
     assert!(critical(&e).is_empty(), "{:?}", critical(&e));
 }
 
+/// Local compute cost of each hot-path stage: live round trips (buy, then
+/// exit by rule) on the LiteSVM chain, all recorded into one registry.
+/// `Submit` includes LiteSVM executing the transaction synchronously; no
+/// network is involved anywhere, so none of this is landing latency.
+///
+/// Run: `cargo test --release -p tool-adapter-conformance --test
+/// engine_litesvm_e2e hot_path_stage_costs -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement: prints per-stage percentiles, asserts only that stages were measured"]
+fn hot_path_stage_costs() {
+    let metrics = Arc::new(Metrics::new());
+    let rounds = 25u64;
+    for round in 0..rounds {
+        let (dir, snapshot, mint, wallet, chain) = setup(&format!("perf-{round}"));
+        let slot = snapshot.context_slot;
+        let mut e = engine(Setup {
+            dir: &dir,
+            snapshot: &snapshot,
+            mint,
+            wallet,
+            tip: if round % 2 == 0 { 0 } else { 10_000 },
+            kill_file: None,
+            exit_slots: 3,
+            metrics: metrics.clone(),
+            bundle: false,
+            max_attempts: 1,
+            strategies: None,
+        });
+        e.open_live_wallet(WalletId(1), &chain).unwrap();
+        e.on_market_event(&launch(slot, mint));
+        e.tick(Slot(slot + 1), Some(&chain));
+        chain.advance();
+        e.tick(Slot(slot + 2), Some(&chain));
+        e.on_slot(Slot(slot + 5));
+        e.tick(Slot(slot + 5), Some(&chain));
+        chain.advance();
+        e.tick(Slot(slot + 6), Some(&chain));
+        e.tick(Slot(slot + 7), Some(&chain));
+        assert_eq!(chain.executions.get(), 2, "{:?}", e.status().log);
+    }
+    println!(
+        "{:<12} {:>6} {:>10} {:>10} {:>10} {:>10}",
+        "stage", "count", "p50 us", "p95 us", "p99 us", "max us"
+    );
+    for s in metrics.snapshots() {
+        println!(
+            "{:<12} {:>6} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+            s.stage.name(),
+            s.count,
+            s.p50_nanos as f64 / 1_000.0,
+            s.p95_nanos as f64 / 1_000.0,
+            s.p99_nanos as f64 / 1_000.0,
+            s.max_nanos as f64 / 1_000.0
+        );
+    }
+    assert!(metrics.snapshot(tool_metrics::Stage::Sign).is_some());
+}
+
 #[test]
 fn an_operator_flatten_sells_a_live_position_on_chain_through_the_pipeline() {
     let (dir, snapshot, mint, wallet, chain) = setup("flatten");
