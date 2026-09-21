@@ -5,9 +5,35 @@ make the system trade less (ADR-013, [06-keys-and-signing.md](06-keys-and-signin
 
 ---
 
+## 0. As built
+
+Sections 1–6 are the Phase 0 design. This is what was implemented:
+
+| Design | As built |
+|---|---|
+| Node + Fastify, TypeScript | Rust, Axum on tokio: `crates/api`, binary `tool-api` |
+| Postgres read models, SSE stream | the engine publishes status snapshots on the bus (NATS, or in-process); the API keeps the latest per engine; the dashboard polls. No Postgres, no SSE |
+| `/v1/...` routes | `GET /api/health` (no auth), `GET /api/engines`, `GET /api/engines/{id}/status`, `POST /api/engines/{id}/commands`, `GET /api/engines/{id}/token/{mint}`, `GET /api/engines/{id}/wallet/{address}`; `/` and static paths serve the dashboard |
+| Next.js 16 dashboard | static TypeScript single-page app (`dashboard/`, compiled with `tsc`, no framework, no runtime dependencies), served by the API from the same origin |
+| `Idempotency-Key` on control | not implemented (below) |
+
+**Commands and retries.** The API reads no `Idempotency-Key` header. It
+gives each command a server-side correlation id, used only to match the
+engine's reply; audits every command it forwards or rate-limits, with
+the engine's result; and limits each operator to `commands_per_minute`. A retried or
+double-clicked command runs again. That is safe because every command is
+idempotent in effect: `pause`, `resume`, `kill`, `set_mode` and
+`reduce_limits` set state, so a second call changes nothing (and
+`reduce_limits` refuses any raise); `flatten` skips every position whose
+exit is already queued or in flight, so a repeat queues no second exit
+(engine test `flatten_exits_every_paper_position_through_the_pipeline_once_and_is_audited`).
+A `504` after `command_timeout_ms` means the reply was not seen, not that
+the command was not applied: check the status or the audit log before
+retrying.
+
 ## 1. Shape
 
-- **Runtime**: Node, Fastify, TypeScript 7.
+- **Runtime** (design; as built see §0): Node, Fastify, TypeScript 7.
 - **Transport**: HTTP/JSON for requests, SSE for the live stream.
 - **Binding**: localhost on the engine host, reached over a VPN/SSH tunnel.
   Not exposed to the public internet, and not behind "just a password".
@@ -58,7 +84,8 @@ Rate limiting on all mutating endpoints. Every request is logged to
 | GET | `/v1/risk/limits` | effective limits by scope |
 | GET | `/v1/audit?since=` | audit log |
 
-**Control** (all audited, all idempotent via `Idempotency-Key`)
+**Control** (design; as built see §0: audited, rate limited, idempotent in
+effect, no `Idempotency-Key`)
 
 | Method | Path | Effect |
 |---|---|---|
@@ -106,6 +133,9 @@ The consistent rule: **never render an unavailable number as a real one.**
 
 ## 6. Dashboard
 
+- **As built**: a static TypeScript single-page app served by the API
+  (§0). The design below (Next.js 16 App Router, Server Components, SSE) was
+  not built.
 - **Next.js 16 App Router**, Server Components for reads, a thin client layer
   for the live stream.
 - **Data path**: server components call the API (never the database directly,

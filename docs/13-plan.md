@@ -251,6 +251,8 @@ existing interfaces, each with its own fixtures.
 ## Phase 8 — API and dashboard
 
 **Deliverables**: Fastify API, Next.js dashboard, SSE stream, audit log.
+*As built*: Axum API (`tool-api`), static TypeScript dashboard, polled
+status, audit log ([09-api-and-dashboard.md](09-api-and-dashboard.md) §0).
 
 **Acceptance**
 1. Contract tests for every endpoint, including authorization failures.

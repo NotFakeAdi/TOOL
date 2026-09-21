@@ -19,7 +19,8 @@ are Rust. API and dashboard are TypeScript.
 time; predictable memory behaviour and no GC pauses matter more than iteration
 speed. Account decoding is byte-layout work Rust does without a serialization
 layer. The dashboard is a UI problem where the ecosystem is TypeScript, and
-the repo already has Next.js 16.
+the repo already has Next.js 16. (As built: the dashboard is plain TypeScript
+without Next.js, and the API is Rust; see ADR-013.)
 
 **Rejected.**
 - *All TypeScript.* GC pauses land inside a decision window; web3.js decode
@@ -254,6 +255,13 @@ that fall behind, and subject wildcards that match the event model.
 
 **Decision.** `services/api` (Fastify) owns auth, read models, control commands
 and the live SSE stream. The dashboard talks only to it.
+
+**As built.** The separation held; the stack did not. The API is Rust (Axum,
+`crates/api`, binary `tool-api`), a separate process that depends only on
+`tool-protocol` and `tool-bus` (enforced by `xtask check`), so the engine
+still serves no UI traffic. The dashboard is a static TypeScript app served
+by the API; status is polled, not streamed. See
+[09-api-and-dashboard.md](09-api-and-dashboard.md) §0.
 
 **Why.** Next's own documentation warns that route handlers deployed as
 functions cannot hold WebSockets and may be terminated when long-running ✅.

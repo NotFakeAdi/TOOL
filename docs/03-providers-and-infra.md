@@ -42,7 +42,7 @@ have not verified any, so budget numbers must come from a current quote.
 | `solana-rpc-client` | 4.2.2 stable (2026-08-28) | Agave 4.x, compatible with `solana-pubkey ^4` |
 | `litesvm` | 0.16.0 (2026-08-24) | in-process SVM; loads `.so` via `add_program_from_file` |
 | `jito-sdk-rust` | 0.3.2 (2025-06-21) | stale → **not used** (ADR-005) |
-| `next` / `react` / `typescript` | 16.3.4 / 19.2 / 7.0.2 | already installed |
+| dashboard: `typescript` / `eslint` / `typescript-eslint` | ^5.9 / ^9.39 / ^8.46 | dev dependencies only; the built dashboard has no runtime dependencies (the Next.js/React plan was not built) |
 
 ---
 

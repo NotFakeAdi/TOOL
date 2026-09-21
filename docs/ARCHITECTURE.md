@@ -81,10 +81,10 @@ flowchart LR
   LED --> DB[(Postgres)]
   INT --> DB
   INT -->|scores, leader lists| BUS
-  API[api — TypeScript] --> DB
+  API[api — Rust/Axum, as built] --> DB
   API -->|ControlCommand| BUS
   BUS -->|control| engine
-  DASH[dashboard — Next.js] --> API
+  DASH[dashboard — static TypeScript, as built] --> API
 ```
 
 ### 2.1 The boundaries and what each one guarantees
@@ -202,9 +202,9 @@ crates/
   testkit/                # fixtures, LiteSVM harness, fake clock, chaos injectors
 services/
   engine/ ledger/ intel/  # thin main.rs: parse config, wire crates, run
-  api/                    # TypeScript (Fastify)
+  api/                    # as built: crates/api (Rust, Axum); the design said Fastify
 apps/
-  dashboard/              # Next.js 16 (the current app/ moves here)
+  dashboard/              # as built: dashboard/ (static TypeScript, tsc); the design said Next.js
 fixtures/                 # recorded stream updates, account snapshots, program dumps
 docs/
 ```

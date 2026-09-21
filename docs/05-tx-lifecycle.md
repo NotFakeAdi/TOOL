@@ -82,7 +82,7 @@ exits, `position_id ‖ rule_id ‖ slot_bucket`).
 | Two strategies reacting to the same event | Different `strategy_id` → different intents, both sized by risk; deliberate |
 | Crash after signing, before recording | Impossible: journal fsync precedes signing (ADR-007) |
 | Crash after recording, before submitting | Recovery finds a `Journaled`/`Signed` attempt and resumes tracking; it re-submits the **same bytes**, which is safe ✅ |
-| Operator double-click in the dashboard | API attaches a client-supplied idempotency key; the same key returns the original result |
+| Operator double-click in the dashboard | Every command is idempotent in effect (state-setting commands; `flatten` skips positions whose exit is pending), commands are rate-limited per operator, and the dashboard confirms first. There is no `Idempotency-Key` ([09-api-and-dashboard.md](09-api-and-dashboard.md) §0) |
 | Config reload mid-flight | `config_epoch` in the hash prevents an old trigger from re-firing under new config |
 
 **At-least-once bus delivery.** Every consumer (`ledger`, `intel`) is
