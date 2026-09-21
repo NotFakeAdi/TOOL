@@ -5300,8 +5300,7 @@ dependencies = [
 name = "tool-backtest"
 version = "0.1.0"
 dependencies = [
- "tool-errors",
- "tool-strategy",
+ "tool-ledger",
  "tool-types",
 ]
 
@@ -5366,6 +5365,7 @@ dependencies = [
  "tokio",
  "tool-adapters",
  "tool-alerts",
+ "tool-backtest",
  "tool-blockhash",
  "tool-bus",
  "tool-chain-state",

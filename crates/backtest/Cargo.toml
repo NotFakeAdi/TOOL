@@ -4,11 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
+description = "Backtest, paper and shadow evaluation: per-strategy books through the ledger crate, costs, rejections by rule, go/no-go."
 
 [lints]
 workspace = true
 
 [dependencies]
 tool-types.workspace = true
-tool-errors.workspace = true
-tool-strategy.workspace = true
+tool-ledger.workspace = true

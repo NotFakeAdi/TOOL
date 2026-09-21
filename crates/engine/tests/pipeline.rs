@@ -592,3 +592,142 @@ fn a_tipped_trade_goes_to_the_block_engine_with_its_tip_in_the_signed_transactio
             .any(|p| p == "bundler-v1")
     );
 }
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The unsigned messages a paper attempt journaled for its route.
+fn paper_messages(dir: &Path) -> (Value, Vec<Vec<u8>>) {
+    let recovery = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
+    let planned: Value = serde_json::from_slice(&recovery.records[0].payload).unwrap();
+    let messages = planned["summary"]["unsigned_messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| unhex(m.as_str().unwrap()))
+        .collect();
+    (planned, messages)
+}
+
+/// Instructions resolved to (program, accounts, data), dropping transfers to
+/// the tip accounts.
+fn resolved_without_tip(
+    tx: &tool_chain_tx::WireTransaction,
+) -> Vec<(Pubkey, Vec<Pubkey>, Vec<u8>)> {
+    let tip_accounts: Vec<Pubkey> = (100..108).map(|b| Pubkey::new([b; 32])).collect();
+    tx.instructions
+        .iter()
+        .map(|ix| {
+            (
+                tx.static_keys[usize::from(ix.program_id_index)],
+                ix.accounts
+                    .iter()
+                    .map(|i| tx.static_keys[usize::from(*i)])
+                    .collect::<Vec<_>>(),
+                ix.data.clone(),
+            )
+        })
+        .filter(|(program, accounts, data)| {
+            tool_types::programs::decode_system_transfer(&tool_types::tx::Instruction {
+                program_id: *program,
+                accounts: accounts
+                    .iter()
+                    .map(|a| tool_types::tx::AccountMeta::readonly(*a))
+                    .collect(),
+                data: data.clone(),
+            })
+            .is_none_or(|(_, to, _)| !tip_accounts.contains(&to))
+        })
+        .collect()
+}
+
+/// Decode an unsigned message by giving it an all-zero signature.
+fn unsigned(message: &[u8]) -> tool_chain_tx::WireTransaction {
+    let mut bytes = vec![1u8];
+    bytes.extend_from_slice(&[0u8; 64]);
+    bytes.extend_from_slice(message);
+    tool_chain_tx::wire::decode(&bytes).unwrap()
+}
+
+#[test]
+fn paper_journals_the_exact_unsigned_message_live_signs_apart_from_the_blockhash() {
+    let key = SigningKey::from_seed(&[42; 32]);
+    let wallet = key.pubkey();
+
+    let paper_dir = temp("identity-paper");
+    let (mut p, slot) = engine(&paper_dir, Mode::Paper, false, None, wallet);
+    p.on_market_event(&launch(slot));
+    p.tick(Slot(slot + 1), None);
+    let (planned, messages) = paper_messages(&paper_dir);
+    assert_eq!(planned["route"], "rpc");
+    assert_eq!(messages.len(), 1, "{planned}");
+
+    let cluster = Scripted {
+        height: Cell::new(1_000),
+        sent: RefCell::new(Vec::new()),
+        routes: RefCell::new(Vec::new()),
+    };
+    let live_dir = temp("identity-live");
+    let (mut l, _) = engine(&live_dir, Mode::Live, true, Some(signer()), wallet);
+    LiveGate::new(true, ClusterId::Devnet, live_dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    l.open_live_wallet(WalletId(1), &cluster).unwrap();
+    l.on_market_event(&launch(slot));
+    l.tick(Slot(slot + 1), Some(&cluster));
+    let sent = cluster.sent.borrow();
+    assert_eq!(sent.len(), 1, "{:?}", l.status().log);
+    let mut live = tool_chain_tx::wire::decode(&sent[0]).unwrap();
+    assert_ne!(live.recent_blockhash, [0; 32]);
+    live.recent_blockhash = [0; 32];
+    assert_eq!(
+        tool_chain_tx::wire::message_bytes(&live).unwrap(),
+        messages[0],
+        "paper built, byte for byte, the message live signed (blockhash aside)"
+    );
+}
+
+#[test]
+fn paper_charges_the_tip_and_journals_the_legs_live_bundles_apart_from_the_tip() {
+    let key = SigningKey::from_seed(&[42; 32]);
+    let wallet = key.pubkey();
+
+    let paper_dir = temp("identity-paper-tip");
+    let (mut p, slot) = engine_with(&paper_dir, Mode::Paper, false, None, wallet, 5_000);
+    p.on_market_event(&launch(slot));
+    p.tick(Slot(slot + 1), None);
+    let (planned, messages) = paper_messages(&paper_dir);
+    assert_eq!(planned["route"], "jito_bundle");
+    assert_eq!(planned["summary"]["tip"], 5_000);
+    let status = p.status();
+    assert_eq!(status.attempts[0].tip, 5_000, "the tip is a paper cost");
+    assert_eq!(status.paper_pnl.tips, "5000");
+
+    let cluster = Scripted {
+        height: Cell::new(1_000),
+        sent: RefCell::new(Vec::new()),
+        routes: RefCell::new(Vec::new()),
+    };
+    let live_dir = temp("identity-live-tip");
+    let (mut l, _) = engine_with(&live_dir, Mode::Live, true, Some(signer()), wallet, 5_000);
+    LiveGate::new(true, ClusterId::Devnet, live_dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    l.open_live_wallet(WalletId(1), &cluster).unwrap();
+    l.on_market_event(&launch(slot));
+    l.tick(Slot(slot + 1), Some(&cluster));
+    let sent = cluster.sent.borrow();
+    assert_eq!(sent.len(), messages.len(), "{:?}", l.status().log);
+    for (live_bytes, paper_message) in sent.iter().zip(&messages) {
+        let live = tool_chain_tx::wire::decode(live_bytes).unwrap();
+        assert_eq!(
+            resolved_without_tip(&live),
+            resolved_without_tip(&unsigned(paper_message)),
+            "same instructions, accounts and data once the tip transfer is set aside"
+        );
+    }
+}

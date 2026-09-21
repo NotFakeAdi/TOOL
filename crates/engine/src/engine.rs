@@ -227,6 +227,26 @@ pub struct Engine<S: Syncer> {
     launches: VecDeque<FeedEntry>,
     scanner: tool_scanner::Scanner,
     config_summary: Vec<(String, String)>,
+    /// Which strategy emitted each in-flight intent (outcome attribution).
+    intent_owner: BTreeMap<IntentId, String>,
+    /// Intent outcomes for the paper evaluator; bounded, drained by replay.
+    outcomes: VecDeque<tool_backtest::Outcome>,
+}
+
+/// Outcomes kept for the evaluator when nobody drains them.
+const MAX_OUTCOMES: usize = 10_000;
+/// A safety bound on in-flight intent attribution.
+const MAX_TRACKED_OWNERS: usize = 100_000;
+
+/// Lower-case hex.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 const fn mode_of(m: ModeArg) -> Mode {
@@ -486,6 +506,8 @@ impl<S: Syncer> Engine<S> {
             launches: VecDeque::new(),
             scanner: tool_scanner::Scanner::new(150),
             config_summary: Vec::new(),
+            intent_owner: BTreeMap::new(),
+            outcomes: VecDeque::new(),
         };
         if !ledger_ok {
             engine.journal_ok = false;
@@ -896,6 +918,13 @@ impl<S: Syncer> Engine<S> {
                 .process(candidates.clone(), &inputs, &mut self.risk)
         };
         self.metrics.record(Stage::Opportunity, elapsed(start));
+        for c in &candidates {
+            if self.intent_owner.len() >= MAX_TRACKED_OWNERS {
+                self.intent_owner.clear();
+            }
+            self.intent_owner
+                .insert(c.intent.intent_id, c.intent.strategy.0.clone());
+        }
         let modes: BTreeMap<IntentId, Mode> = candidates
             .iter()
             .map(|c| (c.intent.intent_id, c.mode))
@@ -940,6 +969,29 @@ impl<S: Syncer> Engine<S> {
             s.strategy.on_rejected(id, reason);
         }
         self.note("info", format!("intent {} rejected: {reason}", id.to_hex()));
+        if let Some(strategy) = self.intent_owner.remove(id) {
+            let slot = self.state.slot();
+            self.push_outcome(tool_backtest::Outcome::Rejected {
+                strategy,
+                intent: *id,
+                slot,
+                reason: reason.to_owned(),
+            });
+        }
+    }
+
+    fn push_outcome(&mut self, outcome: tool_backtest::Outcome) {
+        if self.outcomes.len() == MAX_OUTCOMES {
+            self.outcomes.pop_front();
+        }
+        self.outcomes.push_back(outcome);
+    }
+
+    /// Take the intent outcomes recorded since the last call (paper fills
+    /// with their costs, and rejections with their reasons), for the
+    /// evaluator. Bounded: an undrained engine keeps only the latest.
+    pub fn drain_outcomes(&mut self) -> Vec<tool_backtest::Outcome> {
+        self.outcomes.drain(..).collect()
     }
 
     fn release(&mut self, work: &Work, settlement: Settlement) {
@@ -1042,6 +1094,10 @@ impl<S: Syncer> Engine<S> {
         ok
     }
 
+    /// Paper execution: the live path's route decision, tip rule and
+    /// per-transaction fees, stopping before the blockhash and the signer.
+    /// The unsigned messages the live path would sign are journaled, so
+    /// paper and live can be compared byte for byte.
     fn paper_fill(&mut self, wallet: WalletId, work: &Work, slot: Slot) {
         let start = Instant::now();
         let built = match self.build(wallet, work, [0; 32]) {
@@ -1049,17 +1105,81 @@ impl<S: Syncer> Engine<S> {
             Err(e) => return self.abandon(work, &format!("build: {e}")),
         };
         self.metrics.record(Stage::Build, elapsed(start));
+        let tip_wanted = work
+            .legs
+            .iter()
+            .map(|l| l.intent.tip_cap.get())
+            .max()
+            .unwrap_or(0);
+        let too_large = matches!(
+            self.format.compile(&built.draft),
+            Err(tool_txfmt::CompileError::TooLarge { .. })
+        );
+        let bundled = tip_wanted > 0 || (too_large && work.legs.len() > 1);
+        // The transactions the live route would sign: one, or one per leg.
+        let drafts = if bundled {
+            if self.config.tip_accounts.is_empty() {
+                return self.abandon(
+                    work,
+                    "bundle route needs published tip accounts; none are configured",
+                );
+            }
+            let mut drafts = Vec::with_capacity(work.legs.len());
+            for leg in &work.legs {
+                let single = Work {
+                    legs: vec![leg.clone()],
+                    mode: work.mode,
+                    attempt: work.attempt,
+                };
+                match self.build(wallet, &single, [0; 32]) {
+                    Ok(b) => drafts.push(b.draft),
+                    Err(e) => return self.abandon(work, &format!("build: {e}")),
+                }
+            }
+            drafts
+        } else {
+            vec![built.draft.clone()]
+        };
+        let tip = if bundled {
+            tip_wanted.max(tool_execution::MIN_TIP_LAMPORTS)
+        } else {
+            0
+        };
+        let tip_cap = self.risk.limits().max_tip_per_tx.get();
+        if tip > tip_cap {
+            return self.abandon(
+                work,
+                &format!("bundle tip {tip} exceeds the risk cap {tip_cap}"),
+            );
+        }
+        let mut messages = Vec::with_capacity(drafts.len());
+        let mut fee = 0u64;
+        for draft in &drafts {
+            match self.format.compile(draft) {
+                Ok(compiled) => messages.push(hex(&compiled.message)),
+                Err(e) => return self.abandon(work, &format!("compile: {e}")),
+            }
+            fee = fee.saturating_add(self.format.fee_of(draft).map_or(0, |f| f.get()));
+        }
         let id = work.legs[0].intent.intent_id;
         let planned = records::planned(
-            RouteId::Rpc,
+            if bundled {
+                RouteId::JitoBundle
+            } else {
+                RouteId::Rpc
+            },
             0,
-            &["paper-v1"],
-            json!({"mode": "paper", "legs": Self::intent_summary(work)}),
+            &["paper-v2"],
+            json!({
+                "mode": "paper",
+                "legs": Self::intent_summary(work),
+                "tip": tip,
+                "unsigned_messages": messages,
+            }),
         );
         if !self.journal_append(id, work.attempt, RecordKind::Planned, &planned) {
             return self.abandon(work, "journal");
         }
-        let fee = self.format.fee_of(&built.draft).map_or(0, |f| f.get());
         // Rent is charged once per token account: accounts that exist on
         // chain or that an earlier paper fill created are not paid for again.
         let new_accounts: Vec<Pubkey> = built
@@ -1070,10 +1190,13 @@ impl<S: Syncer> Engine<S> {
             .collect();
         let rent = new_accounts.len() as u64 * SPL_TOKEN_ACCOUNT_RENT;
         self.paper_accounts.extend(new_accounts);
-        self.paper.paper_costs(fee, 0, rent);
+        self.paper.paper_costs(fee, tip, rent);
+        if let Some(h) = self.paper.holdings_mut(wallet) {
+            h.sol -= i128::from(fee) + i128::from(tip) + i128::from(rent);
+        }
         let mut realized = 0i128;
         let mut delta = 0i8;
-        for (leg, quote) in work.legs.iter().zip(&built.quotes) {
+        for (i, (leg, quote)) in work.legs.iter().zip(&built.quotes).enumerate() {
             let (units, lamports) = match leg.intent.side {
                 Side::Buy => (
                     i128::from(quote.amount_out.raw()),
@@ -1097,6 +1220,31 @@ impl<S: Syncer> Engine<S> {
             }
             realized += r;
             delta += d;
+            // The transaction's costs are attributed to its first leg.
+            let first = i == 0;
+            let strategy = self
+                .intent_owner
+                .remove(&leg.intent.intent_id)
+                .unwrap_or_else(|| leg.intent.strategy.0.clone());
+            self.push_outcome(tool_backtest::Outcome::Filled(tool_backtest::PaperFill {
+                strategy,
+                intent: leg.intent.intent_id,
+                wallet,
+                mint: leg.intent.base_mint,
+                pool: leg.intent.pool,
+                side: leg.intent.side,
+                slot,
+                units,
+                lamports,
+                amount_in: quote.amount_in.raw(),
+                min_out: match leg.intent.guard {
+                    tool_types::Guard::MinOut(a) => Some(a.raw()),
+                    tool_types::Guard::MaxIn(_) => None,
+                },
+                fee: if first { fee } else { 0 },
+                tip: if first { tip } else { 0 },
+                rent: if first { rent } else { 0 },
+            }));
             let fill = Fill {
                 intent_id: leg.intent.intent_id,
                 slot,
@@ -1123,14 +1271,15 @@ impl<S: Syncer> Engine<S> {
         self.release(
             work,
             Settlement {
-                spend: Lamports::new(fee),
+                spend: Lamports::new(fee.saturating_add(tip)),
                 realized_pnl: realized,
                 position_delta: delta,
                 day: self.day(),
             },
         );
         self.metrics.incr(Counter::PaperFills);
-        self.push_attempt(work, "paper", "none", "paper_complete", fee, 0, slot, None);
+        let route = if tip > 0 { "jito_bundle" } else { "none" };
+        self.push_attempt(work, "paper", route, "paper_complete", fee, tip, slot, None);
     }
 
     fn simulate(&mut self, wallet: WalletId, work: &Work, slot: Slot, cluster: &dyn Cluster) {
@@ -1205,6 +1354,7 @@ impl<S: Syncer> Engine<S> {
         self.release(work, Settlement::default());
         // A simulation ends the intent: strategies learn it did not execute.
         for leg in &work.legs {
+            self.intent_owner.remove(&leg.intent.intent_id);
             for s in &mut self.strategies {
                 s.strategy
                     .on_rejected(&leg.intent.intent_id, &format!("simulated: {detail}"));
@@ -1783,6 +1933,9 @@ impl<S: Syncer> Engine<S> {
             }
         }
         let t = self.tracked.remove(&key).expect("present");
+        for leg in &t.work.legs {
+            self.intent_owner.remove(&leg.intent.intent_id);
+        }
         self.metrics.incr(match outcome {
             Outcome::LandedOk { .. } => Counter::AttemptsLanded,
             Outcome::LandedFailed { .. } => Counter::AttemptsFailed,

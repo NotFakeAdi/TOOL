@@ -355,7 +355,7 @@ fn market(snapshot: &Snapshot, mint: Pubkey) -> MarketState {
     s
 }
 
-fn sniper(tip: u64) -> Sniper {
+fn sniper(tip: u64, exit_slots: u64) -> Sniper {
     Sniper::new(SniperConfig {
         id: StrategyId("sniper".into()),
         mode: Mode::Live,
@@ -382,7 +382,7 @@ fn sniper(tip: u64) -> Sniper {
         max_event_age_slots: 10,
         max_stream_lag_slots: 5,
         max_pending_slots: 5,
-        exit: ExitPolicy::new(vec![ExitRule::TimeStop { slots: 3 }]),
+        exit: ExitPolicy::new(vec![ExitRule::TimeStop { slots: exit_slots }]),
     })
 }
 
@@ -410,13 +410,34 @@ fn launch(slot: u64, mint: Pubkey) -> MarketEvent {
     }
 }
 
-fn engine(
-    dir: &Path,
-    snapshot: &Snapshot,
+/// Everything the engine can be assembled with for these tests.
+struct Setup<'a> {
+    dir: &'a Path,
+    snapshot: &'a Snapshot,
     mint: Pubkey,
     wallet: Pubkey,
     tip: u64,
-) -> Engine<FileSyncer> {
+    kill_file: Option<PathBuf>,
+    exit_slots: u64,
+    metrics: Arc<Metrics>,
+}
+
+/// A signing seed that looks like a real one, so a leak scan can find it.
+fn seed() -> [u8; 32] {
+    *blake3::hash(b"tool e2e wallet seed").as_bytes()
+}
+
+fn engine(s: Setup<'_>) -> Engine<FileSyncer> {
+    let Setup {
+        dir,
+        snapshot,
+        mint,
+        wallet,
+        tip,
+        kill_file,
+        exit_slots,
+        metrics,
+    } = s;
     Engine::new(EngineParts {
         config: EngineConfig {
             engine_id: "e2e".into(),
@@ -440,7 +461,7 @@ fn engine(
         },
         state: market(snapshot, mint),
         strategies: vec![StrategySlot {
-            strategy: Box::new(sniper(tip)),
+            strategy: Box::new(sniper(tip, exit_slots)),
             configured: Mode::Live,
         }],
         limits: RiskLimits::canary(),
@@ -454,18 +475,18 @@ fn engine(
         }],
         journal: FileJournal::open(dir.join("journal.bin"), FileSyncer).unwrap(),
         signer: Some(LocalSigner::new(
-            vec![SigningKey::from_seed(&[42; 32])],
+            vec![SigningKey::from_seed(&seed())],
             RateLimit {
                 max_signatures: 10,
                 window_slots: 1_000,
             },
-            None,
+            kill_file,
         )),
         format: Box::new(V0Format),
         fees: Box::new(TieredFeePolicy::default()),
         submission: Box::new(DefaultV1Submission),
         gate: LiveGate::new(true, ClusterId::Devnet, dir.join("arm")),
-        metrics: Arc::new(Metrics::new()),
+        metrics,
     })
 }
 
@@ -478,18 +499,44 @@ fn critical(e: &Engine<FileSyncer>) -> Vec<String> {
         .collect()
 }
 
-/// Settle one round trip and return the ledger's records.
-fn round_trip(tip: u64, name: &str) -> (Chain, PathBuf, Pubkey, Pubkey, String) {
+/// A live round trip's aftermath, kept alive for inspection.
+struct Done {
+    chain: Chain,
+    dir: PathBuf,
+    mint: Pubkey,
+    wallet: Pubkey,
+    realized: String,
+    engine: Engine<FileSyncer>,
+    metrics: Arc<Metrics>,
+}
+
+fn setup(name: &str) -> (PathBuf, Snapshot, Pubkey, Pubkey, Chain) {
     let dir = temp(name);
     let snapshot = Snapshot::load_file("pump", "snapshot-sol.json");
     let mint = recorded_mint();
-    let slot = snapshot.context_slot;
-    let wallet = SigningKey::from_seed(&[42; 32]).pubkey();
+    let wallet = SigningKey::from_seed(&seed()).pubkey();
     let chain = Chain::new(&snapshot, wallet);
     LiveGate::new(true, ClusterId::Devnet, dir.join("arm"))
         .arm(now(), 600)
         .unwrap();
-    let mut e = engine(&dir, &snapshot, mint, wallet, tip);
+    (dir, snapshot, mint, wallet, chain)
+}
+
+/// Enter on a launch and exit by rule, checking every number against the VM.
+fn round_trip(tip: u64, name: &str) -> Done {
+    let (dir, snapshot, mint, wallet, chain) = setup(name);
+    let slot = snapshot.context_slot;
+    let metrics = Arc::new(Metrics::new());
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip,
+        kill_file: None,
+        exit_slots: 3,
+        metrics: metrics.clone(),
+    });
     e.open_live_wallet(WalletId(1), &chain).unwrap();
 
     // Entry: decided, journaled, signed, submitted, executed by the VM.
@@ -504,7 +551,7 @@ fn round_trip(tip: u64, name: &str) -> (Chain, PathBuf, Pubkey, Pubkey, String) 
 
     let loaded = LedgerStore::scan(dir.join("ledger.bin")).unwrap();
     assert_eq!(loaded.records.len(), 1, "the buy is in the durable ledger");
-    let buy = &loaded.records[0].effects;
+    let buy = loaded.records[0].effects.clone();
     let tokens = chain.token_balance_of(&wallet, &mint);
     assert!(tokens > 0);
     assert_eq!(
@@ -540,13 +587,13 @@ fn round_trip(tip: u64, name: &str) -> (Chain, PathBuf, Pubkey, Pubkey, String) 
     e.tick(Slot(slot + 6), Some(&chain));
     e.tick(Slot(slot + 7), Some(&chain));
     let status = e.status();
-    assert!(
+    assert_eq!(
         status
             .attempts
             .iter()
             .filter(|a| a.outcome == "landed_ok")
-            .count()
-            == 2,
+            .count(),
+        2,
         "{:?}",
         status.log
     );
@@ -578,24 +625,35 @@ fn round_trip(tip: u64, name: &str) -> (Chain, PathBuf, Pubkey, Pubkey, String) 
     assert_eq!(status.live_pnl.tips, (buy.tips + sell.tips).to_string());
     assert_eq!(status.wallets[0].live_sol, Some(sol_end));
     let realized = status.live_pnl.realized.clone();
-    drop(e);
-    (chain, dir, mint, wallet, realized)
+    Done {
+        chain,
+        dir,
+        mint,
+        wallet,
+        realized,
+        engine: e,
+        metrics,
+    }
 }
 
 #[test]
 fn a_launch_is_sniped_executed_settled_reconciled_and_exited_on_a_local_chain() {
-    let (chain, _, _, _, _) = round_trip(0, "rpc");
+    let done = round_trip(0, "rpc");
     assert!(
-        chain.routes.borrow().iter().all(|r| *r == RouteId::Rpc),
+        done.chain
+            .routes
+            .borrow()
+            .iter()
+            .all(|r| *r == RouteId::Rpc),
         "untipped trades go to RPC"
     );
 }
 
 #[test]
 fn a_tipped_round_trip_goes_through_the_bundle_route_and_the_tip_is_accounted_apart() {
-    let (chain, _, _, _, _) = round_trip(10_000, "bundle");
+    let done = round_trip(10_000, "bundle");
     assert!(
-        chain
+        done.chain
             .routes
             .borrow()
             .iter()
@@ -606,12 +664,30 @@ fn a_tipped_round_trip_goes_through_the_bundle_route_and_the_tip_is_accounted_ap
 
 #[test]
 fn a_restart_replays_the_ledger_and_re_signs_nothing() {
-    let (chain, dir, mint, wallet, realized) = round_trip(0, "restart");
+    let Done {
+        chain,
+        dir,
+        mint,
+        wallet,
+        realized,
+        engine: before,
+        ..
+    } = round_trip(0, "restart");
+    drop(before);
     let snapshot = Snapshot::load_file("pump", "snapshot-sol.json");
     let slot = snapshot.context_slot;
     let submitted = chain.submissions.get();
 
-    let mut e = engine(&dir, &snapshot, mint, wallet, 0);
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 3,
+        metrics: Arc::new(Metrics::new()),
+    });
     let journal = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
     assert_eq!(journal.torn_tail_bytes, 0);
     let (resumed, abandoned) = e.recover(&journal.records).unwrap();
@@ -647,4 +723,199 @@ fn a_restart_replays_the_ledger_and_re_signs_nothing() {
         2,
         "exactly one signature per trade, before and after the restart"
     );
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn no_key_material_appears_in_any_output_of_a_full_live_run() {
+    use base64::Engine as _;
+    let done = round_trip(10_000, "scrape");
+    let secret = seed();
+    let key = SigningKey::from_seed(&secret);
+    let mut keypair = secret.to_vec();
+    keypair.extend_from_slice(done.wallet.as_bytes());
+
+    // Everything the run wrote or can show: every file in its data
+    // directory (journal, ledger, alerts, audit, arm), the status the API
+    // serves in JSON and Debug form, the metrics endpoint's text, and the
+    // key's own Debug output.
+    let mut outputs: Vec<(String, Vec<u8>)> = std::fs::read_dir(&done.dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (path.display().to_string(), std::fs::read(&path).unwrap())
+        })
+        .collect();
+    assert!(
+        outputs.len() >= 4,
+        "{:?}",
+        outputs.iter().map(|o| &o.0).collect::<Vec<_>>()
+    );
+    let status = done.engine.status();
+    outputs.push(("status json".into(), serde_json::to_vec(&status).unwrap()));
+    outputs.push(("status debug".into(), format!("{status:?}").into_bytes()));
+    outputs.push((
+        "metrics".into(),
+        done.metrics.render_prometheus().into_bytes(),
+    ));
+    outputs.push(("signing key debug".into(), format!("{key:?}").into_bytes()));
+
+    let keypair_array: [u8; 64] = keypair.clone().try_into().unwrap();
+    let needles: Vec<(&str, Vec<u8>)> = vec![
+        ("raw seed", secret.to_vec()),
+        ("first half of the seed", secret[..16].to_vec()),
+        ("hex seed", hex(&secret).into_bytes()),
+        (
+            "upper-case hex seed",
+            hex(&secret).to_uppercase().into_bytes(),
+        ),
+        (
+            "base58 seed",
+            tool_chain_tx::pubkey_to_base58(&Pubkey::new(secret)).into_bytes(),
+        ),
+        (
+            "base58 keypair",
+            tool_chain_tx::signature_to_base58(&Signature::new(keypair_array)).into_bytes(),
+        ),
+        (
+            "base64 seed",
+            base64::engine::general_purpose::STANDARD
+                .encode(secret)
+                .into_bytes(),
+        ),
+        (
+            "base64 keypair",
+            base64::engine::general_purpose::STANDARD
+                .encode(&keypair)
+                .into_bytes(),
+        ),
+        (
+            "json byte array",
+            format!("{:?}", &secret[..8]).into_bytes(),
+        ),
+        (
+            "compact json byte array",
+            format!("{:?}", &secret[..8]).replace(' ', "").into_bytes(),
+        ),
+    ];
+    for (source, haystack) in &outputs {
+        for (what, needle) in &needles {
+            assert!(!contains(haystack, needle), "{what} found in {source}");
+        }
+    }
+    // Control: the scan finds what is there — the public address is shown.
+    let address = tool_chain_tx::pubkey_to_base58(&done.wallet);
+    assert!(
+        outputs.iter().any(|(_, h)| contains(h, address.as_bytes())),
+        "the public address is visible, so absence above is meaningful"
+    );
+}
+
+#[test]
+fn the_kill_file_stops_signing_within_one_tick_with_no_bus_or_api() {
+    // No bus, no API, no database exist in this process: the flag file on
+    // the engine host is the only control.
+    let (dir, snapshot, mint, wallet, chain) = setup("kill");
+    let slot = snapshot.context_slot;
+    let kill = dir.join("KILL");
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: Some(kill.clone()),
+        exit_slots: 3,
+        metrics: Arc::new(Metrics::new()),
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    chain.advance();
+    e.tick(Slot(slot + 2), Some(&chain));
+    assert_eq!(chain.executions.get(), 1, "the entry trades normally");
+
+    // The operator drops the flag; the exit, due now, is never signed.
+    std::fs::write(&kill, b"stop").unwrap();
+    for s in 5..9 {
+        e.on_slot(Slot(slot + s));
+        e.tick(Slot(slot + s), Some(&chain));
+        chain.advance();
+    }
+    assert_eq!(chain.executions.get(), 1, "{:?}", e.status().log);
+    assert_eq!(
+        chain.submissions.get(),
+        1,
+        "nothing submitted after the flag"
+    );
+    let signed = FileJournal::<FileSyncer>::scan(dir.join("journal.bin"))
+        .unwrap()
+        .records
+        .iter()
+        .filter(|r| r.kind == RecordKind::Signed)
+        .count();
+    assert_eq!(signed, 1, "exactly one signature: the entry");
+    assert!(
+        e.status()
+            .log
+            .iter()
+            .any(|l| l.message.to_lowercase().contains("kill")),
+        "the refusal names the kill switch: {:?}",
+        e.status().log
+    );
+}
+
+#[test]
+fn an_injected_balance_discrepancy_halts_the_wallet() {
+    let (dir, snapshot, mint, wallet, chain) = setup("discrepancy");
+    let slot = snapshot.context_slot;
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 20,
+        metrics: Arc::new(Metrics::new()),
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    chain.advance();
+    e.tick(Slot(slot + 2), Some(&chain));
+    assert_eq!(chain.executions.get(), 1);
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+
+    // Lamports the ledger never saw arrive: chain and ledger now disagree.
+    chain
+        .vm
+        .borrow_mut()
+        .svm
+        .airdrop(&to_address(&wallet), 12_345)
+        .unwrap();
+    e.tick(Slot(slot + 3), Some(&chain));
+    e.tick(Slot(slot + 4), Some(&chain));
+    assert!(
+        e.status()
+            .log
+            .iter()
+            .any(|l| l.level == "critical" && l.message.contains("halted: drift")),
+        "{:?}",
+        e.status().log
+    );
+    // The exit comes due; a halted wallet signs nothing.
+    for s in 20..26 {
+        e.on_slot(Slot(slot + s));
+        e.tick(Slot(slot + s), Some(&chain));
+        chain.advance();
+    }
+    assert_eq!(chain.executions.get(), 1, "{:?}", e.status().log);
 }
