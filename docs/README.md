@@ -1,11 +1,15 @@
 # Architecture documentation
 
-Status: **approved with amendments 2026-09-12. Phase 0 not started.**
+Status: **implemented through Phase 9 as far as this environment allows (2026-09-22)**
+— see [phases/03-09-completion.md](phases/03-09-completion.md) for what is
+VERIFIED, PARTIAL and UNPROVEN. Live mainnet trading remains gated off.
 
-Nothing here has been executed. Claims about external systems were checked
-against current documentation on 2026-09-11/12 and are marked ✅ with a source
-in [03-providers-and-infra.md](03-providers-and-infra.md). Anything unverified
-is marked ⚠️ and carries the step that will verify it.
+Operations: [runbook.md](runbook.md) · deployment: [`deploy/README.md`](../deploy/README.md)
+· working checkpoint: [BUILD-STATUS.md](BUILD-STATUS.md) · phase reports: [phases/](phases/).
+
+Design claims about external systems were checked against current
+documentation on 2026-09-11/12 and are marked ✅ with a source in
+[03-providers-and-infra.md](03-providers-and-infra.md).
 
 Repository: `E:\dev\TOOL` (WSL `/mnt/e/dev/TOOL`; moved from `C:\dev\TOOL` on 2026-09-21) → [NotFakeAdi/TOOL](https://github.com/NotFakeAdi/TOOL) (private).
 

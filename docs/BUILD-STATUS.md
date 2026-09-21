@@ -4,7 +4,9 @@ Working checkpoint for the post-Phase-2 continuous implementation run
 (operator instruction 2026-09-17: no phase stops; finish the platform).
 Updated at milestone boundaries so work is resumable from the repository.
 
-Legend: done · in progress · todo. "Verified" names the evidence.
+**State (2026-09-22): implementation complete as far as this environment
+allows.** The acceptance matrix with VERIFIED / PARTIAL / UNPROVEN is in
+[phases/03-09-completion.md](phases/03-09-completion.md).
 
 ## Canonical location (since 2026-09-21)
 
@@ -18,47 +20,43 @@ Legend: done · in progress · todo. "Verified" names the evidence.
 
 Move evidence: [18-environment.md](18-environment.md) §2.2.
 
-In-flight work carried over uncommitted: R1 had started, adding
-`PositionBook::apply_trade` and `realize` to `crates/ledger/src/pnl.rs`. The
-store module and engine wiring are not written yet.
+## Gate at the last checkpoint
 
-## Recovered state (takeover 2026-09-21)
+fmt ✅ · clippy `-D warnings` ✅ · `cargo test --workspace --all-targets`
+**537 passed / 0 failed / 7 ignored** (all network) · doctests ✅ ·
+`xtask check` ✅ (dependencies, vocabulary, deploy consistency, secret scan) ·
+`cargo doc` ✅ · `cargo deny check` ✅ · dashboard typecheck/lint/build ✅, 7/7
+tests. At takeover (`817bf46`): 490 / 0 / 5.
 
-HEAD at takeover: `817bf46`. Gate re-run in WSL at takeover: fmt ✅, clippy
-`-D warnings` ✅, `xtask check` ✅, doctests ✅, `cargo test --workspace
---all-targets` **490 passed / 0 failed / 5 ignored** (all 5 ignored are network
-tests). `origin/main` is at `bb03284` (Phase 2 report); later commits are
-local only.
+## Takeover plan (all done)
 
-| # | Milestone | State | Evidence / notes |
+| # | Item | State | Commit |
 |---|---|---|---|
-| 1 | Yellowstone protobuf → `ChainTransaction`; wire encoder | done | `chain-tx/tests/corpus.rs`, `ingest/tests/chain_conversion.rs` |
-| 2 | Message compilation legacy/v0/v1, ALTs, fee encodings | done | `txfmt/tests/formats.rs`, `chain-tx` |
-| 3 | Real ed25519 signer, encrypted keystore, policy revalidation | done | `signer/tests/hostile.rs` (15 tests) |
-| 4 | RPC/Jito clients, submission, confirmation, expiry, recovery | done | `execution/tests/lifecycle.rs`, `rpc` |
-| 5 | Bundler (planner/tip/submission/fee), multi-wallet, reservations | done | `execution/tests/bundler.rs`, engine bundle route |
-| 6 | Risk engine, ledger/PnL, reconciliation halt | done (ledger not durable) | `risk` proptest, `ledger/tests/chain_truth.rs` |
-| 7 | Strategies + opportunity engine | done | `strategy` (45 tests) |
-| 8 | Intel crates, alerts, exec-analytics | done (thin) | 2–3 tests each |
-| 9 | Engine binary, API, dashboard | done | `engine/tests/*`, `api/tests/http.rs`, `dashboard/test` |
-| 10 | Observability, deployment/runbook, security tooling, final gate | todo | |
+| R1 | Durable ledger; journal torn-tail fix; whole engine on LiteSVM | done | `ddcf971` |
+| R2 | Backtest / paper / shadow evaluator; paper route parity | done | `d2a27da` |
+| R3 | Key-material scan; paper = live message identity; kill file with no bus/API; drift halt | done | `d2a27da` |
+| R4 | Wallet PnL through the ledger; scores, leaders, explanations; resumable backfill | done | `b41b866` |
+| R5 | Prometheus rules, Grafana dashboard, health gauges; daily-loss alert fix | done | `663e1c6` |
+| R6 | systemd units, backup/restore performed, runbook per alert, region RTT tool | done | `663e1c6` |
+| R7 | Secret scan, dependency policy (TLS advisories fixed), CI jobs | done | `663e1c6` |
+| R8 | Network evidence; fallback-v1 policy; Jito pacing | done (funded runs blocked by faucets) | `d8f66bd` + final |
+| R9 | Completion report, final gate, commit | done | final |
 
-## Remaining work (takeover plan, in order)
+## What only the operator can unblock
 
-| # | Item | State |
-|---|---|---|
-| R1 | Durable ledger store (append-only, checksummed, idempotent replay; engine rebuilds lots on restart) | todo |
-| R2 | Backtest / paper / shadow evaluator replacing the reserved backtester | todo |
-| R3 | Acceptance tests: key-material log scrape, paper vs live message identity, kill-file with bus down | todo |
-| R4 | Intel depth: wallet PnL through the ledger crate, deterministic scores, explanations, alert coverage | todo |
-| R5 | Observability: Prometheus rules + Grafana dashboard checked against exported metric names | todo |
-| R6 | Deployment: systemd units, backup/restore (performed), runbook per alert, region RTT tool | todo |
-| R7 | Security tooling: secret scan, dependency policy, CI wiring | todo |
-| R8 | Network evidence: mainnet simulate, devnet engine run, Jito testnet bundle (where reachable) | todo |
-| R9 | Final report, gate, commit | todo |
+1. Fund testnet `B2aLxpVkPgK6cGypomxaisCts71FJoXkRsDX4vfyvrZG` and devnet
+   `Ax8spz2XgK1gG7PTF45dFZj4BmefmhEt1LSTN84xU9fs` (throwaway), then run the
+   funded testnet-bundle and devnet round-trip tests.
+2. A Yellowstone provider and a production host: region measurement, 7-day
+   paper run, deployment drills.
+3. Any canary: explicit approval per strategy and wallet. `mainnet-live`
+   stays unbuilt until then.
 
 ## Environment facts that decide what can be verified
-- No local Postgres, NATS, Docker, Solana CLI, cargo-audit; no sudo. Node 24 on the Windows host.
-- Free public RPC: fixtures and devnet only; never a production ingest path.
-- Cargo runs in WSL from `/mnt/e/dev/TOOL` (`docs/18-environment.md` §1): script file + `MSYS_NO_PATHCONV=1`,
-  `CARGO_TARGET_DIR=~/.cargo-target/TOOL`.
+- No local Postgres, NATS, Docker or Solana CLI; no sudo. `cargo-deny` 0.20.2
+  is installed in WSL. Node 24 on the Windows host.
+- Free public RPC: fixtures, simulation and devnet only; never a production
+  ingest path. The public devnet and testnet faucets refused airdrops on
+  2026-09-21.
+- Cargo runs in WSL from `/mnt/e/dev/TOOL` (`docs/18-environment.md` §1):
+  script file + `MSYS_NO_PATHCONV=1`, `CARGO_TARGET_DIR=~/.cargo-target/TOOL`.

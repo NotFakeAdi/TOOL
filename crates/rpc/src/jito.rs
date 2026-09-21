@@ -6,7 +6,8 @@
 //! Bundles are at most five transactions and commit atomically: either every
 //! transaction lands in order, or none does.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::json;
@@ -72,15 +73,22 @@ pub struct TipFloor {
     pub p99: u64,
 }
 
+/// The block engine's documented default limit: one request per second per
+/// region. Submissions are paced to it locally, before the network.
+pub const DEFAULT_SEND_INTERVAL: Duration = Duration::from_secs(1);
+
 /// A block-engine endpoint (e.g. `https://mainnet.block-engine.jito.wtf`).
 pub struct JitoClient {
     transport: Arc<dyn Transport>,
     base: String,
     tip_floor_url: String,
+    send_interval: Duration,
+    last_send: Mutex<Option<Instant>>,
 }
 
 impl JitoClient {
-    /// A client for a block engine, with the tip-floor URL to use.
+    /// A client for a block engine, with the tip-floor URL to use, paced to
+    /// [`DEFAULT_SEND_INTERVAL`].
     #[must_use]
     pub fn new(
         transport: Arc<dyn Transport>,
@@ -91,7 +99,40 @@ impl JitoClient {
             transport,
             base: base.into(),
             tip_floor_url: tip_floor_url.into(),
+            send_interval: DEFAULT_SEND_INTERVAL,
+            last_send: Mutex::new(None),
         }
+    }
+
+    /// The same client with another minimum interval between `sendBundle`
+    /// calls (an authenticated key may be allowed more).
+    #[must_use]
+    pub fn with_send_interval(mut self, interval: Duration) -> Self {
+        self.send_interval = interval;
+        self
+    }
+
+    /// Take the send slot, or refuse locally when the last send was too
+    /// recent. A refusal is a `RateLimited` error that never reached the
+    /// network; the caller keeps the identical bytes for the next attempt.
+    fn pace(&self, method: &str) -> Result<(), RpcError> {
+        let mut last = self
+            .last_send
+            .lock()
+            .map_err(|_| RpcError::malformed(method, "pacing lock poisoned"))?;
+        let now = Instant::now();
+        if let Some(t) = *last
+            && now.duration_since(t) < self.send_interval
+        {
+            return Err(RpcError::RateLimited {
+                method: format!(
+                    "{method} (paced locally to one per {:?})",
+                    self.send_interval
+                ),
+            });
+        }
+        *last = Some(now);
+        Ok(())
     }
 
     fn bundles_url(&self) -> String {
@@ -132,6 +173,7 @@ impl JitoClient {
         if transactions.is_empty() || transactions.len() > MAX_BUNDLE_TRANSACTIONS {
             return Err(RpcError::malformed(M, "a bundle holds 1 to 5 transactions"));
         }
+        self.pace(M)?;
         let encoded: Vec<String> = transactions
             .iter()
             .map(|t| base64::engine::general_purpose::STANDARD.encode(t))
@@ -284,6 +326,22 @@ mod tests {
         )
     }
 
+    #[test]
+    fn sends_are_paced_locally_to_the_block_engines_rate() {
+        let (c, t) = client(vec![Ok(json!({"result": "a"})), Ok(json!({"result": "b"}))]);
+        assert_eq!(c.send_bundle(&[vec![1]]).unwrap(), "a");
+        assert!(matches!(
+            c.send_bundle(&[vec![2]]),
+            Err(RpcError::RateLimited { .. })
+        ));
+        assert_eq!(
+            t.requests.lock().unwrap().len(),
+            1,
+            "the paced call never reached the network"
+        );
+        let c = c.with_send_interval(Duration::ZERO);
+        assert_eq!(c.send_bundle(&[vec![3]]).unwrap(), "b");
+    }
     #[test]
     fn bundles_are_bounded_before_anything_is_sent() {
         let (c, t) = client(vec![]);

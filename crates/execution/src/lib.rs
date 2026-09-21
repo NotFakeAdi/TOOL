@@ -309,7 +309,9 @@ impl SubmissionPolicy for DefaultV1Submission {
 /// is paid whichever route lands it; what is given up is the block engine's
 /// privacy, which is why this is an explicit policy choice and not the
 /// default. Multi-transaction bundles never fall back: RPC cannot keep them
-/// atomic.
+/// atomic. Submissions refused by the block-engine client's local pacing
+/// (one per second per region) count as failures too, so a saturated send
+/// budget also falls back.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FallbackV1Submission;
 
