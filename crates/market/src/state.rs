@@ -240,6 +240,12 @@ impl MarketState {
             if let Observed::Swap(s) = o
                 && self.lamport_quotes.contains(&s.quote_mint)
             {
+                // Market cap at the trade's own executed price: supply ×
+                // lamports / base units. Unknown without the mint's account.
+                let market_cap = self.mint_supply(&s.base_mint).and_then(|supply| {
+                    (u128::from(s.quote_amount.raw()) * u128::from(supply))
+                        .checked_div(u128::from(s.base_amount.raw()))
+                });
                 self.graph.trade(&TradeObservation {
                     wallet: s.trader,
                     mint: s.base_mint,
@@ -249,7 +255,7 @@ impl MarketState {
                     base: s.base_amount.raw(),
                     lamports: s.quote_amount.raw(),
                     slot: tx.slot,
-                    market_cap: None,
+                    market_cap,
                     launched: self.intel.facts(&s.base_mint).launched_slot,
                 });
             }
@@ -332,6 +338,20 @@ impl MarketState {
     #[must_use]
     pub fn account(&self, key: &Pubkey) -> Option<std::sync::Arc<AccountRecord>> {
         self.chain.snapshot().get(key).cloned()
+    }
+
+    /// A mint's total supply from chain state (the SPL layout both token
+    /// programs share), when its account is known.
+    #[must_use]
+    pub fn mint_supply(&self, mint: &Pubkey) -> Option<u64> {
+        let a = self.account(mint)?;
+        if a.owner != tool_adapters::keys::TOKEN_PROGRAM
+            && a.owner != tool_adapters::keys::TOKEN_2022_PROGRAM
+        {
+            return None;
+        }
+        let bytes: [u8; 8] = a.data.get(36..44)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
     }
 
     /// The account snapshot, for builders and resolvers.

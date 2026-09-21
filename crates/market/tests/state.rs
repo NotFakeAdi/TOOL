@@ -99,6 +99,78 @@ fn recorded_transactions_become_the_same_events_the_adapters_decode() {
 }
 
 #[test]
+fn a_swap_records_the_market_cap_at_its_executed_price_once_the_mint_is_known() {
+    let (tx, swap) = transactions("pump")
+        .into_iter()
+        .find_map(|tx| {
+            let swap = tool_market::adapters()
+                .iter()
+                .filter(|a| a.program_ids().iter().any(|p| tx.account_keys.contains(p)))
+                .filter_map(|a| a.decode_transaction(&tx).ok())
+                .flatten()
+                .find_map(|o| match o {
+                    tool_adapters::Observed::Swap(s)
+                        if s.side == Side::Buy
+                            && s.quote_mint == key(WSOL)
+                            && s.base_amount.raw() > 0 =>
+                    {
+                        Some(s)
+                    }
+                    _ => None,
+                })?;
+            Some((tx, swap))
+        })
+        .expect("a recorded SOL-quoted buy");
+    let apply = |s: &mut MarketState| {
+        s.apply_transaction(
+            &tx,
+            provenance(SourceId::Replay, Certainty::Confirmed, tx.slot, 0),
+        );
+    };
+
+    let mut unknown = state();
+    apply(&mut unknown);
+    assert_eq!(
+        unknown
+            .graph
+            .report(&swap.trader)
+            .unwrap()
+            .median_entry_market_cap,
+        None,
+        "no mint account: unknown, not zero"
+    );
+
+    let supply = 1_000_000_000_000_000u64;
+    let mut data = vec![0u8; 82];
+    data[36..44].copy_from_slice(&supply.to_le_bytes());
+    data[44] = 6;
+    data[45] = 1;
+    let mut known = state();
+    known.apply_account(AccountRecord {
+        pubkey: swap.base_mint,
+        owner: tool_adapters::keys::TOKEN_PROGRAM,
+        lamports: 1_461_600,
+        data: data.into(),
+        slot: tx.slot,
+        write_version: 1,
+        executable: false,
+    });
+    assert_eq!(known.mint_supply(&swap.base_mint), Some(supply));
+    apply(&mut known);
+    assert_eq!(
+        known
+            .graph
+            .report(&swap.trader)
+            .unwrap()
+            .median_entry_market_cap,
+        Some(
+            u128::from(swap.quote_amount.raw()) * u128::from(supply)
+                / u128::from(swap.base_amount.raw())
+        )
+    );
+}
+
+#[test]
 fn a_registered_pool_with_its_accounts_is_quotable_through_the_view() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/mainnet/pump/litesvm/snapshot-sol.json");
