@@ -37,30 +37,40 @@ fn main() -> ExitCode {
 /// Report host-drive headroom and the size of everything this workspace
 /// writes, and fail below the refusal floor.
 ///
-/// The host drive is `/mnt/c` when it exists (WSL: the virtual disk lives
-/// there, so that is the real ceiling) and the workspace otherwise (CI).
+/// Two drives are measured: the workspace's own drive (source, fixtures and,
+/// since the distribution moved there on 2026-09-22, the WSL virtual disk that
+/// holds the build directory; docs/18-environment.md §2.2) and, under WSL, the
+/// Windows system drive `/mnt/c`, whose exhaustion stalls the whole machine.
+/// On CI only the workspace drive exists.
 fn run_storage() -> ExitCode {
     let floors = Floors::default();
-    let host = if Path::new("/mnt/c").is_dir() {
-        PathBuf::from("/mnt/c")
-    } else {
-        PathBuf::from(".")
-    };
-    let space = match tool_storage_guard::disk_space(&host) {
-        Ok(space) => space,
-        Err(err) => {
-            eprintln!("xtask: storage measurement failed, which is itself a failure: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    println!(
-        "storage: host {} free {} of {} (warn < {}, refuse < {})",
-        host.display(),
-        Bytes(space.available),
-        Bytes(space.size),
-        Bytes(floors.warn),
-        Bytes(floors.fail)
-    );
+    let mut hosts = vec![("workspace", PathBuf::from("."))];
+    if Path::new("/mnt/c").is_dir() {
+        hosts.push(("system", PathBuf::from("/mnt/c")));
+    }
+    let mut worst = Verdict::Ok;
+    for (label, host) in &hosts {
+        let space = match tool_storage_guard::disk_space(host) {
+            Ok(space) => space,
+            Err(err) => {
+                eprintln!("xtask: storage measurement failed, which is itself a failure: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "storage: {label} drive ({}) free {} of {} (warn < {}, refuse < {})",
+            host.display(),
+            Bytes(space.available),
+            Bytes(space.size),
+            Bytes(floors.warn),
+            Bytes(floors.fail)
+        );
+        worst = match (worst, floors.classify(space)) {
+            (Verdict::Critical, _) | (_, Verdict::Critical) => Verdict::Critical,
+            (Verdict::Low, _) | (_, Verdict::Low) => Verdict::Low,
+            _ => Verdict::Ok,
+        };
+    }
     let target =
         std::env::var("CARGO_TARGET_DIR").map_or_else(|_| PathBuf::from("target"), PathBuf::from);
     for (label, path) in [
@@ -72,7 +82,7 @@ fn run_storage() -> ExitCode {
             Err(err) => println!("storage: {label} {} not measured: {err}", path.display()),
         }
     }
-    match floors.classify(space) {
+    match worst {
         Verdict::Ok => ExitCode::SUCCESS,
         Verdict::Low => {
             println!("storage: WARNING free space is below the warning floor");

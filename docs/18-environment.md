@@ -60,12 +60,12 @@ Cargo must be invoked inside WSL. Two traps, both hit during Phase 0:
 
 ### The cross-filesystem trade-off (decided, with a revisit trigger)
 
-WSL reads Windows files through `/mnt/c` at a significant I/O penalty, and
+WSL reads Windows files through `/mnt/<drive>` (now `/mnt/e`) at a significant I/O penalty, and
 Rust builds are I/O heavy. Three options were considered:
 
 | Option | Cost |
 |---|---|
-| **Chosen**: source stays at `C:\dev\TOOL`, and inside WSL `CARGO_TARGET_DIR` points at an ext4 path (`~/.cargo-target/TOOL`) | Slower source reads; fast artifact writes; one working copy, which this session can edit directly |
+| **Chosen**: source stays on a Windows drive (`E:\dev\TOOL` since 2026-09-21, §2.2; was `C:\dev\TOOL`), and inside WSL `CARGO_TARGET_DIR` points at an ext4 path (`~/.cargo-target/TOOL`) | Slower source reads; fast artifact writes; one working copy, which this session can edit directly |
 | Clone inside WSL at `~/src/TOOL`, sync via GitHub | Fastest builds, but two working copies and a sync ritual, and this session (running on Windows) could not edit it directly |
 | Everything on Windows with MSVC Build Tools | No WSL needed, but development diverges from production — the thing this decision exists to prevent |
 
@@ -86,10 +86,35 @@ on Windows, and production parity is lost.
 
 | Item | Value |
 |---|---|
-| Location | `C:\dev\TOOL` (was `Desktop\TOOL`, inside OneDrive) |
+| Location | `E:\dev\TOOL`, WSL `/mnt/e/dev/TOOL` (see §2.2; earlier `C:\dev\TOOL`, and before that `Desktop\TOOL`, inside OneDrive) |
 | Remote | `https://github.com/NotFakeAdi/TOOL` — **private** |
 | Branch | `main` |
 | Verified | Remote intact after the move, working tree clean, commit present |
+
+### 2.2 Move from C: to E: (2026-09-21)
+
+C: fell to about 21 GB free, so the repository was copied to `E:\dev\TOOL`
+with `robocopy /E /COPY:DAT /DCOPY:DAT`. Verified before use: 5 015 files and
+590 directories on both sides with identical SHA-256 manifests, the same HEAD
+(`817bf46`) and refs, the same uncommitted changes, and `git fsck --full`
+clean.
+
+The build directory was the real consumer of C:. `CARGO_TARGET_DIR` is
+`~/.cargo-target/TOOL` on WSL's ext4, and that filesystem is the
+distribution's virtual disk, which lived on C:. At the operator's request
+(2026-09-22):
+1. The 28 GB build directory was removed. It is a regenerable cache.
+2. The distribution was exported to `E:\WSL\backup\Ubuntu-24.04-2026-09-22.tar`
+   (4.7 GB) as a safety copy.
+3. The distribution was moved with `wsl --manage Ubuntu-24.04 --move
+   E:\WSL\Ubuntu-24.04`, after `wsl --shutdown`; the first attempt hit a
+   sharing violation while the VM still held the disk.
+
+C: free went from 18.8 GB to 55.5 GB. The old `C:\dev\TOOL` copy was moved,
+hash-verified, to `E:\dev\_archive\TOOL-old-C-copy-2026-09-21`, and `C:\dev`
+no longer exists. Source, fixtures and build artifacts now all live on E:.
+`cargo run -p xtask -- storage` measures the workspace drive, which now also
+holds the build directory, and reports `/mnt/c` as the system drive.
 
 **Why it mattered.** OneDrive would have tried to sync a Rust `target/`
 directory in the tens of gigabytes, rewritten on every build — and can lock

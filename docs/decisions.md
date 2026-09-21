@@ -504,6 +504,10 @@ private GitHub repo; no paid Yellowstone endpoint until the replay and RPC
 pipeline works, with the Yellowstone implementation still written to
 production standard. See [18-environment.md](18-environment.md).
 
+*Amended 2026-09-21:* the repository moved to `E:\dev\TOOL` (WSL
+`/mnt/e/dev/TOOL`) because C: ran low on space; the decision is otherwise
+unchanged ([18-environment.md](18-environment.md) §2.2).
+
 **Why.** Production is Linux, so development should be. OneDrive would sync
 and lock a multi-gigabyte `target/` directory. And paying for a feed before
 there is a pipeline to consume it buys nothing.

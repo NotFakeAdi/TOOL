@@ -7,7 +7,7 @@ against current documentation on 2026-09-11/12 and are marked ✅ with a source
 in [03-providers-and-infra.md](03-providers-and-infra.md). Anything unverified
 is marked ⚠️ and carries the step that will verify it.
 
-Repository: `C:\dev\TOOL` → [NotFakeAdi/TOOL](https://github.com/NotFakeAdi/TOOL) (private).
+Repository: `E:\dev\TOOL` (WSL `/mnt/e/dev/TOOL`; moved from `C:\dev\TOOL` on 2026-09-21) → [NotFakeAdi/TOOL](https://github.com/NotFakeAdi/TOOL) (private).
 
 ## Required review items → where they live
 

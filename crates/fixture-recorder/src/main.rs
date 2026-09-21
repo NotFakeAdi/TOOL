@@ -46,13 +46,11 @@ use crate::rpc::{Rpc, RpcError};
 /// Hard cap on bytes this tool will write in one invocation.
 const MAX_BYTES_PER_RUN: u64 = 64 * 1024 * 1024;
 
-/// The host path whose free space is the real ceiling (docs/18-environment.md §2.1).
+/// The path whose free space is the ceiling for what this tool writes:
+/// fixtures go into the workspace, so the workspace's own drive (`E:` since
+/// the 2026-09-21 move; docs/18-environment.md §2.1).
 fn host_path() -> PathBuf {
-    if Path::new("/mnt/c").is_dir() {
-        PathBuf::from("/mnt/c")
-    } else {
-        PathBuf::from(".")
-    }
+    PathBuf::from(".")
 }
 
 #[derive(Debug, thiserror::Error)]
