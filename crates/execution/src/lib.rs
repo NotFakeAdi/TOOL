@@ -178,6 +178,19 @@ pub trait SubmissionPolicy: Send + Sync {
     ///
     /// `blocks_until_expiry` is derived from block height, never wall clock.
     fn rebroadcast(&self, blocks_until_expiry: i64) -> RebroadcastAction;
+
+    /// A second route for the identical signed bytes on a resend, or `None`.
+    /// Called with the attempt's route, its member count and how many of its
+    /// submissions failed. Identical bytes carry one signature, so at most
+    /// one copy can land whichever route delivers it.
+    fn rebroadcast_fallback(
+        &self,
+        _route: RouteId,
+        _members: usize,
+        _send_errors: u32,
+    ) -> Option<RouteId> {
+        None
+    }
 }
 
 /// `default-v1`: one attempt per bundle.
@@ -286,6 +299,50 @@ impl SubmissionPolicy for DefaultV1Submission {
         } else {
             RebroadcastAction::ResendIdentical
         }
+    }
+}
+
+/// `fallback-v1`: `default-v1`, plus RPC as a second route for a
+/// **single-transaction** bundle once the block engine has failed
+/// [`FALLBACK_AFTER_ERRORS`] submissions. A one-transaction bundle has no
+/// atomicity to lose, and its tip transfer is inside the transaction, so it
+/// is paid whichever route lands it; what is given up is the block engine's
+/// privacy, which is why this is an explicit policy choice and not the
+/// default. Multi-transaction bundles never fall back: RPC cannot keep them
+/// atomic.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FallbackV1Submission;
+
+/// Failed block-engine submissions before RPC is also used.
+pub const FALLBACK_AFTER_ERRORS: u32 = 2;
+
+impl SubmissionPolicy for FallbackV1Submission {
+    fn routes_for(&self, plan: &BundlePlan) -> Vec<RouteId> {
+        DefaultV1Submission.routes_for(plan)
+    }
+
+    fn rebroadcast(&self, blocks_until_expiry: i64) -> RebroadcastAction {
+        DefaultV1Submission.rebroadcast(blocks_until_expiry)
+    }
+
+    fn rebroadcast_fallback(
+        &self,
+        route: RouteId,
+        members: usize,
+        send_errors: u32,
+    ) -> Option<RouteId> {
+        (route == RouteId::JitoBundle && members == 1 && send_errors >= FALLBACK_AFTER_ERRORS)
+            .then_some(RouteId::Rpc)
+    }
+}
+
+/// A submission policy by its configured name.
+#[must_use]
+pub fn submission_policy(name: &str) -> Option<Box<dyn SubmissionPolicy + Send>> {
+    match name {
+        "default-v1" => Some(Box::new(DefaultV1Submission)),
+        "fallback-v1" => Some(Box::new(FallbackV1Submission)),
+        _ => None,
     }
 }
 

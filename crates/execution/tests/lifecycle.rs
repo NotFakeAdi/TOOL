@@ -402,3 +402,85 @@ fn restart_resumes_signed_attempts_with_their_exact_bytes_and_abandons_unsigned_
     }]);
     assert!(records::recover(&bad).is_err());
 }
+
+/// Routes the block engine refuses; RPC accepts.
+#[derive(Default)]
+struct FailingBlockEngine {
+    sent: RefCell<Vec<(RouteId, Vec<Vec<u8>>)>>,
+}
+
+impl Router for FailingBlockEngine {
+    fn submit(&self, route: RouteId, members: &[SignedMember]) -> Result<Option<String>, RpcError> {
+        self.sent
+            .borrow_mut()
+            .push((route, members.iter().map(|m| m.bytes.clone()).collect()));
+        match route {
+            RouteId::JitoBundle => Err(RpcError::RateLimited {
+                method: "sendBundle".into(),
+            }),
+            RouteId::Rpc => Ok(None),
+        }
+    }
+}
+
+fn pending(rounds: usize) -> Script {
+    Script::new(
+        (0..rounds)
+            .map(|i| (100 + i as u64, 99, vec![None]))
+            .collect(),
+    )
+}
+
+#[test]
+fn fallback_sends_a_single_transaction_bundle_over_rpc_once_the_block_engine_fails() {
+    use tool_execution::FallbackV1Submission;
+    let chain = pending(3);
+    let router = FailingBlockEngine::default();
+    let mut a = attempt(vec![member(7)], RouteId::JitoBundle);
+    a.send_errors = 1; // the first submission already failed
+    for _ in 0..2 {
+        a.step(&chain, &router, &FallbackV1Submission);
+    }
+    let sent = router.sent.borrow();
+    let rpc: Vec<&Vec<Vec<u8>>> = sent
+        .iter()
+        .filter(|(r, _)| *r == RouteId::Rpc)
+        .map(|(_, b)| b)
+        .collect();
+    assert!(
+        !rpc.is_empty(),
+        "RPC used after repeated block-engine failures"
+    );
+    assert!(
+        sent.iter()
+            .all(|(_, b)| *b == vec![member(7).bytes.clone()]),
+        "every route carries the identical signed bytes: nothing is re-signed"
+    );
+}
+
+#[test]
+fn fallback_never_splits_a_multi_transaction_bundle_and_default_never_falls_back() {
+    use tool_execution::FallbackV1Submission;
+    let router = FailingBlockEngine::default();
+    let mut bundle = attempt(vec![member(1), member(2)], RouteId::JitoBundle);
+    bundle.send_errors = 5;
+    bundle.step(&pending(1), &router, &FallbackV1Submission);
+    let mut single = attempt(vec![member(3)], RouteId::JitoBundle);
+    single.send_errors = 5;
+    single.step(&pending(1), &router, &DefaultV1Submission);
+    assert!(
+        router
+            .sent
+            .borrow()
+            .iter()
+            .all(|(r, _)| *r == RouteId::JitoBundle),
+        "atomic bundles stay atomic; the default policy keeps one route"
+    );
+}
+
+#[test]
+fn policies_resolve_by_configured_name() {
+    assert!(tool_execution::submission_policy("default-v1").is_some());
+    assert!(tool_execution::submission_policy("fallback-v1").is_some());
+    assert!(tool_execution::submission_policy("fast-and-loose").is_none());
+}

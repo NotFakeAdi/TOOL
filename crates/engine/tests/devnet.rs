@@ -562,7 +562,12 @@ fn simulate_on(url: &str, genesis: &str, cluster: ClusterId, label: &str) {
             }),
             configured: Mode::Simulate,
         }],
-        limits: RiskLimits::canary(),
+        // The payer is a live trader borrowed for simulation only: its
+        // balance is not ours to protect, and nothing is signed or sent.
+        limits: RiskLimits {
+            sol_balance_floor: Lamports::ZERO,
+            ..RiskLimits::canary()
+        },
         priorities: BTreeMap::new(),
         wallets: vec![WalletSpec {
             id: WalletId(1),

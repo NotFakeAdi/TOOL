@@ -228,6 +228,16 @@ impl TrackedAttempt {
         let resent = match policy.rebroadcast(blocks_left) {
             RebroadcastAction::ResendIdentical => {
                 let _ = self.submit(router);
+                if let Some(route) =
+                    policy.rebroadcast_fallback(self.route, self.members.len(), self.send_errors)
+                {
+                    // The same bytes on a second route: one signature, so at
+                    // most one copy can land.
+                    self.sends += 1;
+                    if router.submit(route, &self.members).is_err() {
+                        self.send_errors += 1;
+                    }
+                }
                 true
             }
             RebroadcastAction::Wait | RebroadcastAction::Stop => false,

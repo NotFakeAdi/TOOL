@@ -165,7 +165,11 @@ restore the latest backup into a new directory and compare with
 RPC or block-engine calls are failing. Rebroadcasts keep identical bytes
 and a 429 never causes a re-sign, so this degrades landing, not safety.
 Check the provider and Jito status pages; if one region is failing, move
-`jito_url` to another region and restart.
+`jito_url` to another region and restart. If the block engine keeps
+refusing, `[execution] policy = "fallback-v1"` also sends *single-
+transaction* bundles over RPC (the identical signed bytes, so at most one
+copy lands; the tip is inside the transaction) at the cost of the block
+engine's privacy. Multi-transaction bundles never fall back.
 
 ### ToolLandRateLow
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 use tool_bus::Bus;
 use tool_chain_state::AccountRecord;
 use tool_config::Config;
-use tool_execution::DefaultV1Submission;
+
 use tool_fees::{Congestion, TieredFeePolicy, Urgency};
 use tool_ingest::{DataSource, IngestEvent};
 use tool_journal::{FileJournal, FileSyncer, Syncer};
@@ -221,6 +221,13 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
         },
         vec![tool_adapters::keys::WSOL_MINT],
     );
+    let submission =
+        tool_execution::submission_policy(&config.execution.policy).ok_or_else(|| {
+            RunError::Config(format!(
+                "unknown execution policy '{}' (expected default-v1 or fallback-v1)",
+                config.execution.policy
+            ))
+        })?;
     let mut engine = Engine::new(EngineParts {
         config: EngineConfig {
             engine_id: config.engine.id.clone(),
@@ -251,7 +258,7 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
         signer,
         format: Box::new(V0Format),
         fees: Box::new(TieredFeePolicy::default()),
-        submission: Box::new(DefaultV1Submission),
+        submission,
         gate: LiveGate::new(config.allow_live_trading, cluster_id, data_dir.join("ARM")),
         metrics: metrics.clone(),
     });
