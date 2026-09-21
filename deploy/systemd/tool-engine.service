@@ -19,7 +19,9 @@ Type=simple
 User=tool
 Group=tool
 EnvironmentFile=/etc/tool/engine.env
-ExecStartPre=/opt/tool/bin/engine check --config /etc/tool/engine.toml
+# Local preflight (configuration, funded-mainnet safety, providers, directories,
+# keystores, free disk); the engine checks the cluster itself at startup.
+ExecStartPre=/opt/tool/bin/engine preflight --config /etc/tool/engine.toml --offline
 ExecStart=/opt/tool/bin/engine run --config /etc/tool/engine.toml
 # SIGINT is the engine's graceful stop (it finishes the tick, journal intact).
 KillSignal=SIGINT

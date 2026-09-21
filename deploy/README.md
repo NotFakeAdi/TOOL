@@ -42,7 +42,7 @@ sudo deploy/scripts/install.sh        # users, layout above, units, examples
 # edit /etc/tool/{engine.toml,engine.env,api.toml}; secrets stay in
 # engine.env and are read from it, never typed on a command line:
 sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine keys new --keystore /var/lib/tool/keystore/tool.keystore --label devnet-1'
-sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine check --config /etc/tool/engine.toml'
+sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine preflight --config /etc/tool/engine.toml'
 sudo systemctl daemon-reload
 sudo systemctl enable --now tool-engine tool-api tool-backup.timer
 ```

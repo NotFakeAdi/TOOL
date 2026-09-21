@@ -48,7 +48,7 @@ fn now() -> u64 {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: engine <check|run|arm|disarm|keys|backfill|backtest|inspect> ... (see the crate documentation)"
+        "usage: engine <check|preflight|run|arm|disarm|keys|backfill|backtest|inspect> ... (see the crate documentation)"
     );
     ExitCode::from(2)
 }
@@ -362,6 +362,19 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
+        // `engine preflight --config c.toml [--offline]`: every production
+        // check, secrets never printed; exit 1 on any FAIL.
+        "preflight" => {
+            let checks = tool_engine::preflight::run(&config, !flag(&args, "--offline"));
+            println!("{}", tool_engine::preflight::render(&checks));
+            if tool_engine::preflight::failed(&checks) {
+                eprintln!("preflight: FAILED");
+                ExitCode::FAILURE
+            } else {
+                println!("preflight: ok");
+                ExitCode::SUCCESS
+            }
+        }
         "arm" => {
             let Some(minutes) = arg(&args, "--minutes").and_then(|m| m.parse::<u64>().ok()) else {
                 return usage();

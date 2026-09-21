@@ -1098,7 +1098,15 @@ impl<S: Syncer> Engine<S> {
             return;
         }
         let start = Instant::now();
-        let candidates = std::mem::take(&mut self.pending);
+        let mut candidates = std::mem::take(&mut self.pending);
+        // A wallet's ceiling applies before risk, so an intent is judged
+        // against the book it will trade: a live strategy on a paper-capped
+        // wallet makes a paper trade, sized on paper balances. Only lowers.
+        for c in &mut candidates {
+            if let Some(a) = self.wallets.get(c.intent.wallet) {
+                c.mode = c.mode.min(a.spec.max_mode);
+            }
+        }
         let batch = {
             let inputs = Inputs {
                 state: &self.state,

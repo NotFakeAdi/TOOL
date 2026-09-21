@@ -47,6 +47,11 @@ fi
 
 install -d "$root/opt/tool/bin" "$root/opt/tool/dashboard/dist" "$root/opt/tool/deploy/scripts" \
   "$root/opt/tool/docs" "$root/etc/systemd/system" "$root/etc/prometheus"
+# The binaries being replaced are kept as *.prev: rollback is stop, move
+# them back, start (docs/production-readiness.md).
+for b in engine api; do
+  if [ -e "$root/opt/tool/bin/$b" ]; then cp -p "$root/opt/tool/bin/$b" "$root/opt/tool/bin/$b.prev"; fi
+done
 install -m 0755 "$target/engine" "$root/opt/tool/bin/engine"
 install -m 0755 "$target/tool-api" "$root/opt/tool/bin/api"
 install -m 0644 dashboard/index.html dashboard/styles.css "$root/opt/tool/dashboard/"
@@ -76,6 +81,6 @@ Next (as root): edit /etc/tool/{engine.toml,engine.env,api.toml}; then create
 the key and check the configuration with the secrets read from engine.env,
 never typed on a command line:
   sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine keys new --keystore /var/lib/tool/keystore/tool.keystore --label devnet-1'
-  sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine check --config /etc/tool/engine.toml'
+  sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine preflight --config /etc/tool/engine.toml'
   systemctl daemon-reload && systemctl enable --now tool-engine tool-api tool-backup.timer
 EOF

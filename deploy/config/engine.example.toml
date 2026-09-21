@@ -80,6 +80,8 @@ reconcile_every_slots = 150
 paper_balance = 1_000_000_000
 execution_units = 300_000
 typical_priority_fee = 10_000
+# Free space the data volume must keep for the engine to start (default 2 GiB).
+# min_free_disk_bytes = 2_147_483_648
 
 # The engine refuses to start unless the endpoint reports this genesis hash.
 [cluster]

@@ -493,6 +493,53 @@ fn now() -> u64 {
 }
 
 #[test]
+fn a_wallet_caps_the_mode_and_operators_move_only_below_the_configured_one() {
+    // OFF < PAPER < SIMULATE < LIVE. A live strategy on a paper-capped
+    // wallet trades on paper.
+    let dir = temp("ladder");
+    let mut capped = spec(1, Pubkey::new([9; 32]));
+    capped.max_mode = Mode::Paper;
+    let (mut e, slot) = engine_of(
+        &dir,
+        Mode::Live,
+        false,
+        None,
+        vec![capped],
+        sniper(Mode::Live, 0),
+    );
+    e.on_market_event(&launch(slot));
+    e.tick(Slot(slot + 1), None);
+    let status = e.status();
+    assert_eq!(status.attempts.len(), 1, "{:?}", status.log);
+    assert_eq!(
+        status.attempts[0].mode, "paper",
+        "the wallet's ceiling wins"
+    );
+
+    // A paper-configured strategy: simulate and live are raises, refused;
+    // off and back to paper are allowed.
+    let dir = temp("ladder-paper");
+    let (mut e, _) = engine(&dir, Mode::Paper, false, None, Pubkey::new([9; 32]));
+    let id = StrategyId("sniper".into());
+    for (to, allowed, now) in [
+        (ModeArg::Simulate, false, Mode::Paper),
+        (ModeArg::Live, false, Mode::Paper),
+        (ModeArg::Off, true, Mode::Off),
+        (ModeArg::Paper, true, Mode::Paper),
+    ] {
+        let r = e.command(
+            Command::SetMode {
+                strategy: "sniper".into(),
+                mode: to,
+            },
+            "op",
+        );
+        assert_eq!(r.is_ok(), allowed, "{to:?}: {r:?}");
+        assert_eq!(e.mode(&id), now);
+    }
+}
+
+#[test]
 fn commands_lower_but_never_raise() {
     let dir = temp("commands");
     let (mut e, _) = engine(&dir, Mode::Paper, false, None, Pubkey::new([9; 32]));

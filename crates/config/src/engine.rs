@@ -37,6 +37,15 @@ pub struct EngineSection {
     pub execution_units: u32,
     /// Priority fee assumed when no recent observation exists, lamports.
     pub typical_priority_fee: u64,
+    /// Free space the data volume must have for the engine to start
+    /// (default 2 GiB): the journal and ledger must be able to grow.
+    #[serde(default = "two_gib")]
+    pub min_free_disk_bytes: u64,
+}
+
+/// Serde default for `min_free_disk_bytes`.
+const fn two_gib() -> u64 {
+    2 * 1024 * 1024 * 1024
 }
 
 /// The cluster.

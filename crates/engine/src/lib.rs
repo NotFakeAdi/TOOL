@@ -16,6 +16,7 @@ pub mod book;
 pub mod builder;
 pub mod engine;
 pub mod gate;
+pub mod preflight;
 pub mod rpc_cluster;
 pub mod run;
 pub mod wallets;

@@ -93,6 +93,20 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
     let plan = assemble::plan(config)?;
     let data_dir = PathBuf::from(&config.engine.data_dir);
     std::fs::create_dir_all(&data_dir).map_err(|e| RunError::Config(e.to_string()))?;
+    // Local preflight before any network or key: configuration, funded-mainnet
+    // safety, providers (online only), directories and keystores, free disk.
+    let checks = crate::preflight::startup(config, offline);
+    if crate::preflight::failed(&checks) {
+        let failures: Vec<String> = checks
+            .iter()
+            .filter(|c| c.level == crate::preflight::Level::Fail)
+            .map(|c| format!("{}: {}", c.name, c.detail))
+            .collect();
+        return Err(RunError::Config(format!(
+            "preflight failed: {}",
+            failures.join("; ")
+        )));
+    }
     let metrics = Arc::new(Metrics::new());
 
     let (cluster, cluster_id) = if offline {
