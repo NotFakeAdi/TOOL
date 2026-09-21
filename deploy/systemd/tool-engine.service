@@ -8,6 +8,11 @@ Description=TOOL trading engine
 Documentation=file:///opt/tool/docs/runbook.md
 After=network-online.target nats-server.service
 Wants=network-online.target
+# A crash loop is a signal, not something to hide: after 5 failed starts in
+# 300 s systemd stops restarting. These belong in [Unit]: in [Service]
+# systemd ignores the interval, and the loop would never stop.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -21,9 +26,6 @@ KillSignal=SIGINT
 TimeoutStopSec=30
 Restart=on-failure
 RestartSec=5
-# A crash loop is a signal, not something to hide.
-StartLimitIntervalSec=300
-StartLimitBurst=5
 
 # Hardening: nothing but the data directory is writable.
 UMask=0077

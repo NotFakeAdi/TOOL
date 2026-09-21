@@ -25,6 +25,7 @@ use tool_adapters::keys;
 use tool_chain_state::AccountRecord;
 use tool_engine::gate::{Cluster as ClusterId, DEVNET_GENESIS, LiveGate, MAINNET_GENESIS};
 use tool_engine::rpc_cluster::RpcCluster;
+use tool_engine::run;
 use tool_engine::wallets::WalletSpec;
 use tool_engine::{Cluster, Engine, EngineConfig, EngineParts, StrategySlot};
 use tool_execution::DefaultV1Submission;
@@ -529,6 +530,7 @@ fn simulate_on(url: &str, genesis: &str, cluster: ClusterId, label: &str) {
         .unwrap_or_else(|e| panic!("{label} curve does not resolve: {e}"));
     let dir = home().join(format!("sim-{label}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let metrics = Arc::new(Metrics::new());
     let mut engine = Engine::new(EngineParts {
         config: EngineConfig {
             engine_id: format!("{label}-simulate"),
@@ -582,7 +584,7 @@ fn simulate_on(url: &str, genesis: &str, cluster: ClusterId, label: &str) {
         fees: Box::new(TieredFeePolicy::default()),
         submission: Box::new(DefaultV1Submission),
         gate: LiveGate::new(false, cluster, dir.join("arm")),
-        metrics: Arc::new(Metrics::new()),
+        metrics: metrics.clone(),
     });
     let cluster = RpcCluster {
         rpc: client_for(url),
@@ -596,9 +598,289 @@ fn simulate_on(url: &str, genesis: &str, cluster: ClusterId, label: &str) {
     for l in status.log.iter().rev() {
         println!("[{}] {} {}", l.slot, l.level, l.message);
     }
+    print_stages(&metrics);
     let attempt = status.attempts.first().expect("an attempt was simulated");
     assert_eq!(attempt.mode, "simulate");
     assert_eq!(attempt.outcome, "simulated_ok", "{:?}", status.log);
+}
+
+fn print_stages(metrics: &Metrics) {
+    println!(
+        "{:<12} {:>6} {:>11} {:>11} {:>11} {:>11}",
+        "stage", "count", "p50 us", "p95 us", "p99 us", "max us"
+    );
+    for s in metrics.snapshots() {
+        let us = |n: u64| n as f64 / 1_000.0;
+        println!(
+            "{:<12} {:>6} {:>11.1} {:>11.1} {:>11.1} {:>11.1}",
+            s.stage.name(),
+            s.count,
+            us(s.p50_nanos),
+            us(s.p95_nanos),
+            us(s.p99_nanos),
+            us(s.max_nanos)
+        );
+    }
+}
+
+fn percentiles(label: &str, unit: &str, mut v: Vec<u64>) {
+    if v.is_empty() {
+        println!("{label}: no samples");
+        return;
+    }
+    v.sort_unstable();
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    println!(
+        "{label}: n {} p50 {}{unit} p95 {}{unit} p99 {}{unit} max {}{unit}",
+        v.len(),
+        at(0.50),
+        at(0.95),
+        at(0.99),
+        v[v.len() - 1]
+    );
+}
+
+/// A real mainnet read + paper session over public JSON-RPC polling (no
+/// Yellowstone provider is available here): recent pump transactions are
+/// fetched as they confirm, normalized, decoded by the adapters into market
+/// events, and fed to a paper sniper through opportunity and risk; the
+/// accounts new pools need are read over RPC, and the paper path builds and
+/// prices each trade. Nothing is signed or sent; the live gate is closed.
+///
+/// Delivery delay here is RPC polling (poll interval plus confirmation plus
+/// the public endpoint), not stream latency. Run:
+/// `cargo test --release -p tool-engine --test devnet mainnet_read_paper_session -- --ignored --nocapture`
+/// (`TOOL_MAINNET_RPC`, `TOOL_SESSION_SECS` to override).
+#[test]
+#[ignore = "network: mainnet read and paper only (public RPC, no key, nothing signed or sent)"]
+#[allow(clippy::too_many_lines, reason = "one session, read top to bottom")]
+fn mainnet_read_paper_session() {
+    use std::collections::BTreeSet;
+    let url = std::env::var("TOOL_MAINNET_RPC")
+        .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".into());
+    let secs: u64 = std::env::var("TOOL_SESSION_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
+    let rpc = client_for(&url);
+    assert_eq!(rpc.genesis_hash().unwrap(), MAINNET_GENESIS, "not mainnet");
+    let dir = home().join(format!("mainnet-session-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let paper_wallet = Pubkey::new([0x5e; 32]);
+    let sniper = tool_strategy::sniper::Sniper::new(tool_strategy::sniper::SniperConfig {
+        id: StrategyId("shadow-sniper".into()),
+        mode: Mode::Paper,
+        wallets: vec![WalletId(1)],
+        protocols: vec![ProtocolId::PumpFun],
+        quote_mints: vec![keys::WSOL_MINT],
+        spend: 10_000_000,
+        daily_spend: 1_000_000_000,
+        min_liquidity: 1,
+        max_liquidity: None,
+        min_market_cap: None,
+        max_market_cap: None,
+        min_holders: None,
+        creator_denylist: vec![],
+        creator_allowlist: None,
+        max_creator_prior_launches: None,
+        require_no_mint_authority: true,
+        require_no_freeze_authority: true,
+        max_transfer_fee_bps: 0,
+        allow_token_2022: true,
+        max_top_holders_bps: None,
+        max_creator_bps: None,
+        min_token_age_slots: None,
+        max_token_age_slots: None,
+        max_open_positions: None,
+        multi_wallet_bundle: false,
+        slippage_bps: 500,
+        fee_cap: Lamports::new(100_000),
+        tip_cap: Lamports::ZERO,
+        cooldown_slots: 0,
+        // RPC polling arrives tens of slots late; a stream would not.
+        max_event_age_slots: 400,
+        max_stream_lag_slots: 400,
+        max_pending_slots: 60,
+        exit: tool_strategy::common::ExitPolicy::new(vec![
+            tool_strategy::common::ExitRule::TimeStop { slots: 150 },
+        ]),
+    });
+    let mut engine = Engine::new(EngineParts {
+        config: EngineConfig {
+            engine_id: "mainnet-read-paper".into(),
+            max_attempts: 1,
+            queue_ttl_slots: 300,
+            stuck_slots: 3_000,
+            fee: tool_engine::builder::FeeInputs {
+                urgency: Urgency::Normal,
+                congestion: Congestion {
+                    typical_priority_fee: Lamports::new(10_000),
+                },
+                execution_units: 300_000,
+            },
+            tip_accounts: vec![],
+            paper_balance: 5_000_000_000,
+            reconcile_every_slots: u64::MAX,
+            alert_thresholds: tool_alerts::Thresholds::default(),
+            alert_log: None,
+            audit_log: None,
+            ledger_path: None,
+        },
+        state: MarketState::new(
+            GraphConfig {
+                funding_link_lamports: 1_000_000_000,
+                co_trade_link: 3,
+                snipe_window_slots: 5,
+                scalp_hold_slots: 150,
+                hold_slots: 216_000,
+                min_closed_to_classify: 2,
+            },
+            vec![keys::WSOL_MINT],
+        ),
+        strategies: vec![StrategySlot {
+            strategy: Box::new(sniper),
+            configured: Mode::Paper,
+        }],
+        limits: RiskLimits::canary(),
+        priorities: BTreeMap::new(),
+        wallets: vec![WalletSpec {
+            id: WalletId(1),
+            pubkey: paper_wallet,
+            label: "paper".into(),
+            max_mode: Mode::Paper,
+            max_queue: 4,
+        }],
+        journal: FileJournal::open(dir.join("journal.bin"), FileSyncer).unwrap(),
+        signer: None,
+        format: Box::new(V0Format),
+        fees: Box::new(TieredFeePolicy::default()),
+        submission: Box::new(DefaultV1Submission),
+        gate: LiveGate::new(false, ClusterId::Mainnet, dir.join("arm")),
+        metrics: metrics.clone(),
+    });
+    let cluster = RpcCluster {
+        rpc: client_for(&url),
+        jito: None,
+    };
+    let pace = || std::thread::sleep(Duration::from_millis(250));
+    let started = Instant::now();
+    let mut seen: BTreeSet<tool_types::Signature> = BTreeSet::new();
+    let (mut txs, mut events, mut rpc_errors, mut launches) = (0u64, 0u64, 0u64, 0u64);
+    let (mut delay_s, mut slot_lag, mut fetch_ms) = (Vec::new(), Vec::new(), Vec::new());
+    let mut first_poll = true;
+    while started.elapsed() < Duration::from_secs(secs) {
+        let Ok(sigs) = rpc.signatures_for_address(&keys::PUMP_PROGRAM, 40, Commitment::Confirmed)
+        else {
+            rpc_errors += 1;
+            pace();
+            continue;
+        };
+        pace();
+        // The newest confirmed slot the endpoint serves, from a cheap read.
+        let head = rpc
+            .multiple_accounts(&[keys::PUMP_PROGRAM], Commitment::Confirmed)
+            .map(|(s, _)| s)
+            .ok();
+        let fresh: Vec<_> = sigs
+            .into_iter()
+            .filter(|(s, _, ok)| *ok && seen.insert(*s))
+            .collect();
+        if first_poll {
+            // Mark the backlog seen; measure only what confirms from now on.
+            first_poll = false;
+            continue;
+        }
+        for (sig, _, _) in fresh.into_iter().rev().take(12) {
+            pace();
+            let t0 = Instant::now();
+            let tx = match rpc.transaction(&sig, Commitment::Confirmed) {
+                Ok(Some(tx)) => tx,
+                Ok(None) => continue,
+                Err(_) => {
+                    rpc_errors += 1;
+                    continue;
+                }
+            };
+            fetch_ms.push(u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            if let Some(bt) = tx.block_time {
+                delay_s.push(u64::try_from(now.as_secs() as i64 - bt).unwrap_or(0));
+            }
+            if let Some(h) = head {
+                slot_lag.push(h.0.saturating_sub(tx.slot.0));
+                engine.on_slot(h);
+            }
+            let before = engine.state.stats().events;
+            engine.on_transaction(
+                &tx,
+                Certainty::Confirmed,
+                u64::try_from(now.as_millis()).unwrap_or(0),
+            );
+            txs += 1;
+            events += engine.state.stats().events - before;
+        }
+        // Accounts every registered pool needs (twice: dependencies appear
+        // once the pool account is known).
+        let pools = engine.state.pools().len() as u64;
+        if pools > launches {
+            launches = pools;
+        }
+        for _ in 0..2 {
+            run::refresh_accounts(&mut engine, &cluster);
+            pace();
+        }
+        let slot = engine.state.slot();
+        engine.tick(slot, None);
+    }
+    let status = engine.status();
+    let d = engine.state.stats();
+    println!(
+        "session {}s against {}: {} transactions, {} events, {} decode failures, {} pools registered, {} rpc errors",
+        started.elapsed().as_secs(),
+        if std::env::var("TOOL_MAINNET_RPC").is_ok() {
+            "TOOL_MAINNET_RPC"
+        } else {
+            "public mainnet-beta"
+        },
+        txs,
+        events,
+        d.failures,
+        launches,
+        rpc_errors
+    );
+    percentiles(
+        "delivery delay (block time to decode, RPC polling)",
+        " s",
+        delay_s,
+    );
+    percentiles("slot lag (endpoint head minus tx slot)", " slots", slot_lag);
+    percentiles("getTransaction round trip", " ms", fetch_ms);
+    for s in &status.strategies {
+        for (k, v) in &s.diagnostics {
+            if !k.starts_with("config.") {
+                println!("  {} {k} = {v}", s.id);
+            }
+        }
+    }
+    let outcomes: BTreeMap<&str, usize> =
+        status.attempts.iter().fold(BTreeMap::new(), |mut m, a| {
+            *m.entry(a.outcome.as_str()).or_default() += 1;
+            m
+        });
+    println!("paper attempts by outcome: {outcomes:?}");
+    for l in status.log.iter().filter(|l| l.level != "info").take(10) {
+        println!("  [{}] {} {}", l.slot, l.level, l.message);
+    }
+    print_stages(&metrics);
+    assert!(txs > 0, "no mainnet transaction was processed");
+    assert!(events > 0, "the adapters decoded nothing");
+    assert!(
+        status.attempts.iter().all(|a| a.mode == "paper"),
+        "paper only"
+    );
 }
 
 #[test]

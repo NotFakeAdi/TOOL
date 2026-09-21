@@ -37,20 +37,20 @@ Operator access is over an SSH or WireGuard tunnel.
 ```sh
 cargo build --release -p tool-engine -p tool-api
 (cd dashboard && npm ci && npm run build)
-sudo useradd --system --home /var/lib/tool --shell /usr/sbin/nologin tool
-sudo useradd --system --home /var/lib/tool-api --shell /usr/sbin/nologin tool-api
-sudo install -d -o tool -g tool -m 0700 /var/lib/tool /var/lib/tool/keystore /var/backups/tool
-sudo install -d -o tool-api -g tool-api -m 0700 /var/lib/tool-api
-sudo install -m 0755 target/release/engine target/release/api /opt/tool/bin/
-sudo cp deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
-sudo cp deploy/prometheus/alerts.yml /etc/prometheus/tool-alerts.yml
-# edit /etc/tool/{engine.toml,engine.env,api.toml}, then:
-sudo -u tool env TOOL_KEYSTORE_PASSPHRASE=… /opt/tool/bin/engine keys new \
-  --keystore /var/lib/tool/keystore/tool.keystore --label devnet-1
-sudo -u tool /opt/tool/bin/engine check --config /etc/tool/engine.toml
+sudo apt install nats-server          # the control-plane bus (localhost only)
+sudo deploy/scripts/install.sh        # users, layout above, units, examples
+# edit /etc/tool/{engine.toml,engine.env,api.toml}; secrets stay in
+# engine.env and are read from it, never typed on a command line:
+sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine keys new --keystore /var/lib/tool/keystore/tool.keystore --label devnet-1'
+sudo -u tool sh -c 'set -a; . /etc/tool/engine.env; exec /opt/tool/bin/engine check --config /etc/tool/engine.toml'
 sudo systemctl daemon-reload
 sudo systemctl enable --now tool-engine tool-api tool-backup.timer
 ```
+
+The release build names the API binary `tool-api`; the installer places it
+at `/opt/tool/bin/api`, the path the unit uses. `install.sh --root DIR`
+stages the same layout without root (no users, no ownership) for checking:
+`systemd-analyze verify --root=DIR` then validates the installed units.
 
 Import [`grafana/tool-overview.json`](grafana/tool-overview.json) into Grafana
 with the Prometheus data source.

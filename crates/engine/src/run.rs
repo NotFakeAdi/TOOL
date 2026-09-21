@@ -105,7 +105,7 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
     } else {
         let rpc = SolanaRpc::new(
             Arc::new(HttpTransport::new(Duration::from_secs(20))),
-            &config.cluster.rpc_url,
+            &endpoint("cluster.rpc_url", &config.cluster.rpc_url)?,
         );
         let genesis = rpc
             .genesis_hash()
@@ -116,13 +116,17 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
                 expected: config.cluster.expected_genesis.clone(),
             });
         }
-        let jito = config.cluster.jito_url.as_ref().map(|url| {
-            tool_rpc::JitoClient::new(
-                Arc::new(HttpTransport::new(Duration::from_secs(20))),
-                url,
-                format!("{url}/api/v1/bundles/tip_floor"),
-            )
-        });
+        let jito = match &config.cluster.jito_url {
+            Some(value) => {
+                let url = endpoint("cluster.jito_url", value)?;
+                Some(tool_rpc::JitoClient::new(
+                    Arc::new(HttpTransport::new(Duration::from_secs(20))),
+                    &url,
+                    format!("{url}/api/v1/bundles/tip_floor"),
+                ))
+            }
+            None => None,
+        };
         (
             Some(RpcCluster { rpc, jito }),
             ClusterId::from_genesis(&genesis),
@@ -398,6 +402,81 @@ pub fn handle_query<S: Syncer>(engine: &Engine<S>, payload: &[u8]) -> QueryResul
         error: None,
         data,
     }
+}
+
+/// A provider endpoint from configuration: the value itself or, written
+/// `env:NAME`, the environment variable `NAME`, so a URL that carries an API
+/// key never sits in a config file. An unset variable stops startup rather
+/// than defaulting to something else.
+///
+/// # Errors
+/// [`RunError::Config`] naming the field and the variable, never a value.
+pub fn endpoint(field: &str, value: &str) -> Result<String, RunError> {
+    match value.strip_prefix("env:") {
+        Some(name) => match std::env::var(name) {
+            Ok(v) if !v.trim().is_empty() => Ok(v),
+            _ => Err(RunError::Config(format!(
+                "{field}: environment variable {name} is not set"
+            ))),
+        },
+        None => Ok(value.to_owned()),
+    }
+}
+
+/// A provider token named by an `*_env` setting. A named variable that is
+/// unset stops startup: a provider would otherwise see an anonymous client.
+///
+/// # Errors
+/// [`RunError::Config`] naming the field and the variable.
+pub fn token(field: &str, env: Option<&str>) -> Result<Option<String>, RunError> {
+    env.map(|name| match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => Ok(v),
+        _ => Err(RunError::Config(format!(
+            "{field}: environment variable {name} is not set"
+        ))),
+    })
+    .transpose()
+}
+
+/// Where each provider setting comes from (a literal or an environment
+/// variable), after checking that every named variable is set. Never a
+/// value: URLs may carry API keys.
+///
+/// # Errors
+/// The first provider setting that does not resolve.
+pub fn provider_summary(config: &Config) -> Result<Vec<String>, RunError> {
+    let origin = |field: &str, value: &str| -> Result<String, RunError> {
+        endpoint(field, value)?;
+        Ok(match value.strip_prefix("env:") {
+            Some(name) => format!("{field}: from environment variable {name} (set)"),
+            None => format!("{field}: literal in the configuration file"),
+        })
+    };
+    let mut out = vec![origin("cluster.rpc_url", &config.cluster.rpc_url)?];
+    match &config.cluster.jito_url {
+        Some(v) => out.push(origin("cluster.jito_url", v)?),
+        None => out.push("cluster.jito_url: not configured (no bundles)".to_owned()),
+    }
+    match &config.source {
+        tool_config::SourceSection::Replay { .. } => {
+            out.push("source: replay recording".to_owned());
+        }
+        tool_config::SourceSection::Yellowstone {
+            endpoint: e,
+            x_token_env,
+            ..
+        } => {
+            out.push(origin("source.endpoint", e)?);
+            out.push(match token("source.x_token_env", x_token_env.as_deref())? {
+                Some(_) => format!(
+                    "source.x_token_env: environment variable {} (set)",
+                    x_token_env.as_deref().unwrap_or_default()
+                ),
+                None => "source.x_token_env: none (unauthenticated endpoint)".to_owned(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Configuration summary shown to operators: no secrets, no key locations.
@@ -712,5 +791,32 @@ mod tests {
         let missing = DiskWatch::start(PathBuf::from("/nonexistent/tool-data"));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(missing.reading(), None, "unmeasured stays unmeasured");
+    }
+
+    #[test]
+    fn provider_endpoints_come_from_the_file_or_a_named_variable_never_a_default() {
+        assert_eq!(
+            endpoint("cluster.rpc_url", "https://rpc.example").unwrap(),
+            "https://rpc.example"
+        );
+        // PATH is set wherever tests run; its value stands in for a URL.
+        assert_eq!(
+            endpoint("cluster.rpc_url", "env:PATH").unwrap(),
+            std::env::var("PATH").unwrap()
+        );
+        let missing = endpoint("cluster.rpc_url", "env:TOOL_TEST_SURELY_UNSET_9F3A")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("cluster.rpc_url")
+                && missing.contains("TOOL_TEST_SURELY_UNSET_9F3A is not set"),
+            "{missing}"
+        );
+        assert_eq!(token("source.x_token_env", None).unwrap(), None);
+        assert!(token("source.x_token_env", Some("PATH")).unwrap().is_some());
+        assert!(
+            token("source.x_token_env", Some("TOOL_TEST_SURELY_UNSET_9F3A")).is_err(),
+            "a named token that is unset stops startup"
+        );
     }
 }

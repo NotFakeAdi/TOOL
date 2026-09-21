@@ -79,11 +79,15 @@ fn backfill(config: &tool_config::Config, args: &[String]) -> ExitCode {
         .and_then(|m| m.parse().ok())
         .unwrap_or(1_000);
     let rps = arg(args, "--rps").and_then(|m| m.parse().ok()).unwrap_or(5);
+    let url = match run::endpoint("cluster.rpc_url", &config.cluster.rpc_url) {
+        Ok(u) => u,
+        Err(e) => return fail(e),
+    };
     let rpc = tool_rpc::SolanaRpc::new(
         Arc::new(tool_rpc::HttpTransport::new(
             std::time::Duration::from_secs(20),
         )),
-        &config.cluster.rpc_url,
+        &url,
     );
     match rpc.genesis_hash() {
         Ok(g) if g == config.cluster.expected_genesis => {}
@@ -297,7 +301,7 @@ fn gate(config: &tool_config::Config) -> Result<LiveGate, RunError> {
         Arc::new(tool_rpc::HttpTransport::new(
             std::time::Duration::from_secs(20),
         )),
-        &config.cluster.rpc_url,
+        &run::endpoint("cluster.rpc_url", &config.cluster.rpc_url)?,
     );
     let genesis = rpc
         .genesis_hash()
@@ -341,12 +345,19 @@ fn main() -> ExitCode {
         "backtest" => backtest(&config, &args),
         "check" => match tool_engine::assemble::plan(&config) {
             Ok(plan) => {
+                let providers = match run::provider_summary(&config) {
+                    Ok(p) => p,
+                    Err(e) => return fail(e),
+                };
                 println!(
                     "configuration ok: {} strategies, {} wallets, live acknowledged: {}",
                     plan.strategies.len(),
                     plan.wallets.len(),
                     config.allow_live_trading
                 );
+                for line in providers {
+                    println!("  {line}");
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => fail(e),
@@ -430,9 +441,17 @@ fn main() -> ExitCode {
                             .iter()
                             .filter_map(|a| tool_chain_tx::pubkey_from_base58(a).ok())
                             .collect();
+                        let (endpoint, x_token) = match run::endpoint("source.endpoint", endpoint)
+                            .and_then(|e| {
+                                run::token("source.x_token_env", x_token_env.as_deref())
+                                    .map(|t| (e, t))
+                            }) {
+                            Ok(v) => v,
+                            Err(e) => return fail(e),
+                        };
                         let yellowstone = YellowstoneConfig {
                             endpoint: endpoint.clone(),
-                            x_token: x_token_env.as_ref().and_then(|v| std::env::var(v).ok()),
+                            x_token,
                             market_programs: tool_market::adapters()
                                 .iter()
                                 .flat_map(|a| a.program_ids().iter().copied())

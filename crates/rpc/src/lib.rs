@@ -335,4 +335,22 @@ mod tests {
         assert!(limited.is_transient() && !limited.may_have_been_accepted());
         assert!(!answered.is_transient() && !answered.may_have_been_accepted());
     }
+
+    #[test]
+    fn transport_errors_never_carry_the_endpoint_secret() {
+        // Paid providers put the API key in the query or the path.
+        let t = HttpTransport::new(Duration::from_secs(2));
+        for url in [
+            "http://127.0.0.1:1/?api-key=SECRET-QUERY-TOKEN",
+            "http://127.0.0.1:1/SECRET-PATH-TOKEN/",
+            "http://user:SECRET-USERINFO@127.0.0.1:1/",
+            "http://[not-a-host/?api-key=SECRET-BAD-URI",
+        ] {
+            let e = t
+                .post(url, "getHealth", &serde_json::json!({}))
+                .expect_err("nothing listens there");
+            let text = format!("{e} {e:?}");
+            assert!(!text.contains("SECRET"), "{url} leaked: {text}");
+        }
+    }
 }

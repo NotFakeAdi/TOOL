@@ -83,12 +83,16 @@ typical_priority_fee = 10_000
 
 # The engine refuses to start unless the endpoint reports this genesis hash.
 [cluster]
+# Any provider value may be written "env:NAME" to read it from the
+# environment instead (engine.env), for URLs that carry an API key:
+#   rpc_url = "env:TOOL_RPC_URL"   jito_url = "env:TOOL_JITO_URL"
+# An unset variable stops startup; `engine check` lists where each comes from.
 rpc_url = "https://api.devnet.solana.com"
 expected_genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 
 [source]
 kind = "yellowstone"
-endpoint = "https://yellowstone.example.invalid:443"
+endpoint = "https://yellowstone.example.invalid:443"   # or "env:TOOL_YELLOWSTONE_URL"
 x_token_env = "YELLOWSTONE_X_TOKEN"
 
 [bus]
