@@ -83,6 +83,9 @@ pub struct PoolRow {
     pub sellable: String,
     /// Token-2022 transfer fee bps; `None` unknown.
     pub transfer_fee_bps: Option<u16>,
+    /// Base mint is a Token-2022 mint.
+    #[serde(default)]
+    pub token_2022: bool,
 }
 
 /// A wallet.
@@ -276,6 +279,13 @@ pub struct TokenView {
     /// Top observed holders (address, amount) and their share of observed
     /// balances in bps.
     pub top_holders: Option<(Vec<(String, u64)>, u16)>,
+    /// Share of supply, bps, the ten largest observed holders hold (the
+    /// token's own pools excluded).
+    #[serde(default)]
+    pub top_holders_supply_bps: Option<u16>,
+    /// Share of supply, bps, the creator was last observed holding.
+    #[serde(default)]
+    pub creator_supply_bps: Option<u16>,
     /// Pools trading it.
     pub pools: Vec<PoolRow>,
 }

@@ -4,6 +4,11 @@
 
 use serde::Deserialize;
 
+/// Serde default for switches that are on unless configured off.
+const fn yes() -> bool {
+    true
+}
+
 /// Engine process settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,6 +153,27 @@ pub struct SniperParams {
     pub require_no_freeze_authority: bool,
     /// Largest Token-2022 transfer fee, bps.
     pub max_transfer_fee_bps: u16,
+    /// Whether Token-2022 mints are bought at all (default: yes).
+    #[serde(default = "yes")]
+    pub allow_token_2022: bool,
+    /// Largest share of supply, bps, the ten largest holders may hold.
+    #[serde(default)]
+    pub max_top_holders_bps: Option<u16>,
+    /// Largest share of supply, bps, the creator may hold.
+    #[serde(default)]
+    pub max_creator_bps: Option<u16>,
+    /// Youngest token bought, slots since its first pool.
+    #[serde(default)]
+    pub min_token_age_slots: Option<u64>,
+    /// Oldest token bought, slots since its first pool.
+    #[serde(default)]
+    pub max_token_age_slots: Option<u64>,
+    /// Most mints held or being bought at once.
+    #[serde(default)]
+    pub max_open_positions: Option<u32>,
+    /// Buy with every configured wallet in one atomic bundle.
+    #[serde(default)]
+    pub multi_wallet_bundle: bool,
     /// Slots between snipes.
     pub cooldown_slots: u64,
     /// Oldest launch event acted on.

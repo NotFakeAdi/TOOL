@@ -52,7 +52,7 @@ function pairs(caption: string, rows: [string, string][], empty: string) {
 
 function poolTable(pools: PoolRow[]): Table {
   return {
-    columns: ["Pool", "Protocol", "Mint", "Quote reserve", "Market cap", "Swaps", "Volume", "Tradable", "Sellable", "Transfer fee"],
+    columns: ["Pool", "Protocol", "Mint", "Quote reserve", "Market cap", "Swaps", "Volume", "Tradable", "Sellable", "Transfer fee", "Token program"],
     rows: pools.map((p) => [
       short(p.pool),
       p.protocol,
@@ -64,6 +64,7 @@ function poolTable(pools: PoolRow[]): Table {
       p.tradable ? "yes" : "no",
       p.sellable,
       bps(p.transfer_fee_bps),
+      p.token_2022 ? "Token-2022" : "SPL Token",
     ]),
     empty: "No pool has resolved state yet.",
   };
@@ -249,6 +250,8 @@ export function token(t: TokenView): Page {
       { label: "…of which migrated", value: known(t.creator_prior_migrations) },
       { label: "Buys / sells observed", value: `${known(t.buys)} / ${known(t.sells)}` },
       { label: "Top-10 share of observed balances", value: t.top_holders ? bps(t.top_holders[1]) : UNKNOWN },
+      { label: "Top-10 share of supply (pools excluded)", value: bps(t.top_holders_supply_bps) },
+      { label: "Creator share of supply", value: bps(t.creator_supply_bps) },
     ],
     tables: [
       { caption: "Pools", table: poolTable(t.pools) },

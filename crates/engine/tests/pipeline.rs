@@ -103,7 +103,11 @@ fn state() -> (MarketState, u64) {
 }
 
 fn sniper(mode: Mode, tip: u64) -> Sniper {
-    Sniper::new(SniperConfig {
+    Sniper::new(sniper_config(mode, tip))
+}
+
+fn sniper_config(mode: Mode, tip: u64) -> SniperConfig {
+    SniperConfig {
         id: StrategyId("sniper".into()),
         mode,
         wallets: vec![WalletId(1)],
@@ -122,6 +126,13 @@ fn sniper(mode: Mode, tip: u64) -> Sniper {
         require_no_mint_authority: true,
         require_no_freeze_authority: true,
         max_transfer_fee_bps: 0,
+        allow_token_2022: true,
+        max_top_holders_bps: None,
+        max_creator_bps: None,
+        min_token_age_slots: None,
+        max_token_age_slots: None,
+        max_open_positions: None,
+        multi_wallet_bundle: false,
         slippage_bps: 500,
         fee_cap: Lamports::new(100_000),
         tip_cap: Lamports::new(tip),
@@ -130,7 +141,7 @@ fn sniper(mode: Mode, tip: u64) -> Sniper {
         max_stream_lag_slots: 5,
         max_pending_slots: 5,
         exit: ExitPolicy::new(vec![ExitRule::TimeStop { slots: 3 }]),
-    })
+    }
 }
 
 fn launch(slot: u64) -> MarketEvent {
@@ -176,6 +187,34 @@ fn engine_with(
     wallet: Pubkey,
     tip: u64,
 ) -> (Engine<FileSyncer>, u64) {
+    engine_of(
+        dir,
+        mode,
+        allow_live,
+        signer,
+        vec![spec(1, wallet)],
+        sniper(mode, tip),
+    )
+}
+
+fn spec(id: u32, pubkey: Pubkey) -> WalletSpec {
+    WalletSpec {
+        id: WalletId(id),
+        pubkey,
+        label: format!("w{id}"),
+        max_mode: Mode::Live,
+        max_queue: 4,
+    }
+}
+
+fn engine_of(
+    dir: &Path,
+    mode: Mode,
+    allow_live: bool,
+    signer: Option<LocalSigner>,
+    wallets: Vec<WalletSpec>,
+    strategy: Sniper,
+) -> (Engine<FileSyncer>, u64) {
     let (state, slot) = state();
     let parts = EngineParts {
         config: EngineConfig {
@@ -200,18 +239,12 @@ fn engine_with(
         },
         state,
         strategies: vec![StrategySlot {
-            strategy: Box::new(sniper(mode, tip)),
+            strategy: Box::new(strategy),
             configured: mode,
         }],
         limits: RiskLimits::canary(),
         priorities: BTreeMap::new(),
-        wallets: vec![WalletSpec {
-            id: WalletId(1),
-            pubkey: wallet,
-            label: "w1".into(),
-            max_mode: Mode::Live,
-            max_queue: 4,
-        }],
+        wallets,
         journal: FileJournal::open(dir.join("journal.bin"), FileSyncer).unwrap(),
         signer,
         format: Box::new(V0Format),
@@ -728,6 +761,113 @@ fn paper_charges_the_tip_and_journals_the_legs_live_bundles_apart_from_the_tip()
             resolved_without_tip(&live),
             resolved_without_tip(&unsigned(paper_message)),
             "same instructions, accounts and data once the tip transfer is set aside"
+        );
+    }
+}
+
+#[test]
+fn a_two_wallet_bundle_is_built_charged_and_booked_per_wallet_in_paper_as_live_signs_it() {
+    let (w1, w2) = (
+        SigningKey::from_seed(&[42; 32]).pubkey(),
+        SigningKey::from_seed(&[43; 32]).pubkey(),
+    );
+    let bundle = |mode| {
+        let mut c = sniper_config(mode, 5_000);
+        c.wallets = vec![WalletId(1), WalletId(2)];
+        c.multi_wallet_bundle = true;
+        Sniper::new(c)
+    };
+
+    let paper_dir = temp("two-wallet-paper");
+    let (mut p, slot) = engine_of(
+        &paper_dir,
+        Mode::Paper,
+        false,
+        None,
+        vec![spec(1, w1), spec(2, w2)],
+        bundle(Mode::Paper),
+    );
+    p.on_market_event(&launch(slot));
+    p.tick(Slot(slot + 1), None);
+    let (planned, messages) = paper_messages(&paper_dir);
+    assert_eq!(planned["route"], "jito_bundle", "{:?}", p.status().log);
+    assert_eq!(messages.len(), 2, "one transaction per wallet");
+    let payers: Vec<Pubkey> = messages
+        .iter()
+        .map(|m| unsigned(m).static_keys[0])
+        .collect();
+    assert_eq!(payers, vec![w1, w2], "each leg paid by its own wallet");
+    let status = p.status();
+    let sol = |id: u32| {
+        status
+            .wallets
+            .iter()
+            .find(|w| w.id == id)
+            .and_then(|w| w.paper_sol)
+            .unwrap()
+    };
+    assert!(
+        sol(1) <= 1_000_000_000 - 10_000_000,
+        "wallet 1 paid its buy"
+    );
+    assert!(
+        sol(2) <= 1_000_000_000 - 10_000_000 - 5_000,
+        "wallet 2 paid its buy and the tip"
+    );
+    assert_eq!(status.paper_pnl.tips, "5000", "one tip for the bundle");
+    assert_eq!(status.paper_pnl.unpriced.len(), 2, "a position per wallet");
+
+    // Live signs the same two transactions (tip aside), each with its own
+    // wallet's key, as one bundle.
+    let cluster = Scripted {
+        height: Cell::new(1_000),
+        sent: RefCell::new(Vec::new()),
+        routes: RefCell::new(Vec::new()),
+    };
+    let live_dir = temp("two-wallet-live");
+    let signer = LocalSigner::new(
+        vec![
+            SigningKey::from_seed(&[42; 32]),
+            SigningKey::from_seed(&[43; 32]),
+        ],
+        RateLimit {
+            max_signatures: 10,
+            window_slots: 100,
+        },
+        None,
+    );
+    let (mut l, _) = engine_of(
+        &live_dir,
+        Mode::Live,
+        true,
+        Some(signer),
+        vec![spec(1, w1), spec(2, w2)],
+        bundle(Mode::Live),
+    );
+    LiveGate::new(true, ClusterId::Devnet, live_dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    l.open_live_wallet(WalletId(1), &cluster).unwrap();
+    l.open_live_wallet(WalletId(2), &cluster).unwrap();
+    l.on_market_event(&launch(slot));
+    l.tick(Slot(slot + 1), Some(&cluster));
+    let sent = cluster.sent.borrow();
+    assert_eq!(sent.len(), 2, "{:?}", l.status().log);
+    assert_eq!(*cluster.routes.borrow(), vec![RouteId::JitoBundle]);
+    for ((live_bytes, paper_message), wallet) in sent.iter().zip(&messages).zip([w1, w2]) {
+        let live = tool_chain_tx::wire::decode(live_bytes).unwrap();
+        assert!(
+            tool_signer::verify(
+                &wallet,
+                &tool_chain_tx::wire::message_bytes(&live).unwrap(),
+                &live.signatures[0]
+            ),
+            "signed by its own wallet"
+        );
+        assert_eq!(
+            resolved_without_tip(&live),
+            resolved_without_tip(&unsigned(paper_message)),
+            "paper built what live signed"
         );
     }
 }

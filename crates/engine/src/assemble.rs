@@ -133,6 +133,29 @@ pub fn strategy(
         StrategyParams::Sniper(p) => {
             let SniperParams { exec, .. } = p;
             let (fee_cap, tip_cap, slippage_bps) = caps(*exec);
+            if let Some(min) = p.min_token_age_slots
+                && (min > p.max_pending_slots || min > p.max_event_age_slots)
+            {
+                return Err(AssembleError::Invalid(format!(
+                    "sniper.min_token_age_slots {min} can never be reached: a launch waits at \
+                     most max_pending_slots {} and is stale after max_event_age_slots {}",
+                    p.max_pending_slots, p.max_event_age_slots
+                )));
+            }
+            if p.multi_wallet_bundle && !(2..=5).contains(&wallets.len()) {
+                return Err(AssembleError::Invalid(format!(
+                    "sniper.multi_wallet_bundle needs 2 to 5 wallets (one bundle), got {}",
+                    wallets.len()
+                )));
+            }
+            if p.multi_wallet_bundle && exec.tip_cap < tool_execution::MIN_TIP_LAMPORTS {
+                return Err(AssembleError::Invalid(format!(
+                    "sniper.multi_wallet_bundle needs exec.tip_cap of at least {} lamports \
+                     (the block engine's minimum tip), got {}",
+                    tool_execution::MIN_TIP_LAMPORTS,
+                    exec.tip_cap
+                )));
+            }
             Box::new(Sniper::new(SniperConfig {
                 id,
                 mode,
@@ -156,6 +179,13 @@ pub fn strategy(
                 require_no_mint_authority: p.require_no_mint_authority,
                 require_no_freeze_authority: p.require_no_freeze_authority,
                 max_transfer_fee_bps: p.max_transfer_fee_bps,
+                allow_token_2022: p.allow_token_2022,
+                max_top_holders_bps: p.max_top_holders_bps,
+                max_creator_bps: p.max_creator_bps,
+                min_token_age_slots: p.min_token_age_slots,
+                max_token_age_slots: p.max_token_age_slots,
+                max_open_positions: p.max_open_positions,
+                multi_wallet_bundle: p.multi_wallet_bundle,
                 slippage_bps,
                 fee_cap,
                 tip_cap,
@@ -391,4 +421,93 @@ pub fn plan(config: &Config) -> Result<Plan, AssembleError> {
         limits,
         priorities,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> SniperParams {
+        SniperParams {
+            protocols: vec!["pump".into()],
+            quote_mints: vec!["So11111111111111111111111111111111111111112".into()],
+            spend: 10_000_000,
+            daily_spend: 100_000_000,
+            min_liquidity: 1,
+            max_liquidity: None,
+            min_market_cap: None,
+            max_market_cap: None,
+            min_holders: None,
+            creator_denylist: vec![],
+            creator_allowlist: None,
+            max_creator_prior_launches: None,
+            require_no_mint_authority: true,
+            require_no_freeze_authority: true,
+            max_transfer_fee_bps: 0,
+            allow_token_2022: true,
+            max_top_holders_bps: Some(3_000),
+            max_creator_bps: Some(1_000),
+            min_token_age_slots: None,
+            max_token_age_slots: Some(100),
+            max_open_positions: Some(3),
+            multi_wallet_bundle: false,
+            cooldown_slots: 0,
+            max_event_age_slots: 10,
+            max_stream_lag_slots: 5,
+            max_pending_slots: 5,
+            exec: ExecParams {
+                slippage_bps: 500,
+                fee_cap: 100_000,
+                tip_cap: 0,
+            },
+            exit: ExitParams {
+                take_profit_bps: None,
+                stop_loss_bps: None,
+                time_stop_slots: Some(3),
+            },
+        }
+    }
+
+    fn build(p: SniperParams, wallets: &[u32]) -> Result<(), AssembleError> {
+        strategy(
+            "sniper",
+            Mode::Paper,
+            wallets.iter().map(|w| WalletId(*w)).collect(),
+            &StrategyParams::Sniper(p),
+        )
+        .map(|_| ())
+    }
+
+    fn invalid(r: Result<(), AssembleError>, field: &str) -> bool {
+        matches!(r, Err(AssembleError::Invalid(m)) if m.contains(field))
+    }
+
+    #[test]
+    fn sniper_settings_that_can_never_work_stop_startup() {
+        assert_eq!(build(params(), &[1]), Ok(()));
+
+        let mut p = params();
+        p.min_token_age_slots = Some(6);
+        assert!(
+            invalid(build(p.clone(), &[1]), "min_token_age_slots"),
+            "a launch never waits that long"
+        );
+        p.min_token_age_slots = Some(5);
+        assert_eq!(build(p, &[1]), Ok(()));
+
+        let mut p = params();
+        p.multi_wallet_bundle = true;
+        p.exec.tip_cap = 10_000;
+        assert!(invalid(build(p.clone(), &[1]), "2 to 5 wallets"));
+        assert!(invalid(
+            build(p.clone(), &[1, 2, 3, 4, 5, 6]),
+            "2 to 5 wallets"
+        ));
+        assert_eq!(build(p.clone(), &[1, 2]), Ok(()));
+        p.exec.tip_cap = 999;
+        assert!(
+            invalid(build(p, &[1, 2]), "tip_cap"),
+            "a bundle below the minimum tip would never be sent"
+        );
+    }
 }

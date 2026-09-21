@@ -50,6 +50,15 @@ min_liquidity = 1
 require_no_mint_authority = true
 require_no_freeze_authority = true
 max_transfer_fee_bps = 0
+# Optional filters; each unknown fact fails closed (the launch is skipped).
+# allow_token_2022 = true          # false refuses Token-2022 mints outright
+# max_top_holders_bps = 3_000      # ten largest observed holders, pools excluded, share of supply
+# max_creator_bps = 1_000          # creator's observed holding, share of supply
+# min_token_age_slots = 2          # wait this long after the first pool (<= max_pending_slots)
+# max_token_age_slots = 100
+# max_open_positions = 3
+# multi_wallet_bundle = true       # every strategy wallet (2 to 5) buys in one atomic bundle;
+#                                  # needs exec.tip_cap >= 1_000 (the tip rides in the last leg)
 cooldown_slots = 0
 max_event_age_slots = 10
 max_stream_lag_slots = 5

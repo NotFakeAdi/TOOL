@@ -192,7 +192,9 @@ pub fn bundle_id(legs: &[BundleLeg]) -> IntentId {
     IntentId::from_bytes(*hasher.finalize().as_bytes())
 }
 
-fn writes(draft: &MessageDraft) -> BTreeSet<Pubkey> {
+/// Every account a draft write-locks, its fee payer included.
+#[must_use]
+pub fn write_set(draft: &MessageDraft) -> BTreeSet<Pubkey> {
     let mut out: BTreeSet<Pubkey> = draft
         .instructions
         .iter()
@@ -247,7 +249,7 @@ impl Bundler {
         // Write-lock conflicts between members.
         if request.atomic {
             let sets: Vec<BTreeSet<Pubkey>> =
-                request.legs.iter().map(|l| writes(&l.draft)).collect();
+                request.legs.iter().map(|l| write_set(&l.draft)).collect();
             for (i, a) in sets.iter().enumerate() {
                 for (j, b) in sets.iter().enumerate().skip(i + 1) {
                     if let Some(account) = a

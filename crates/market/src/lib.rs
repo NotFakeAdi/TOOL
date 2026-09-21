@@ -609,6 +609,7 @@ pub fn facts(snapshot: &PoolSnapshot, base: &MintInfo) -> PoolFacts {
         base.mint_authority.is_some(),
         base.freeze_authority.is_some(),
     );
+    let t22 = base.program == token_safety::TokenProgramKind::Token2022;
     match snapshot {
         PoolSnapshot::PumpCurve(c) => PoolFacts {
             protocol: ProtocolId::PumpFun,
@@ -630,6 +631,7 @@ pub fn facts(snapshot: &PoolSnapshot, base: &MintInfo) -> PoolFacts {
             mint_authority: authorities.0,
             freeze_authority: authorities.1,
             transfer_fee_bps: fee_bps(base, c.slot.0 / SLOTS_PER_EPOCH),
+            base_token_2022: t22,
             slot: c.slot,
         },
         PoolSnapshot::PumpSwap(p) => PoolFacts {
@@ -651,6 +653,7 @@ pub fn facts(snapshot: &PoolSnapshot, base: &MintInfo) -> PoolFacts {
             mint_authority: authorities.0,
             freeze_authority: authorities.1,
             transfer_fee_bps: fee_bps(base, p.slot.0 / SLOTS_PER_EPOCH),
+            base_token_2022: t22,
             slot: p.slot,
         },
         PoolSnapshot::RaydiumCpmm(p) => {
@@ -688,6 +691,7 @@ pub fn facts(snapshot: &PoolSnapshot, base: &MintInfo) -> PoolFacts {
                 mint_authority: authorities.0,
                 freeze_authority: authorities.1,
                 transfer_fee_bps: fee_bps(base, p.epoch),
+                base_token_2022: t22,
                 slot: p.slot,
             }
         }
@@ -730,6 +734,7 @@ pub fn facts(snapshot: &PoolSnapshot, base: &MintInfo) -> PoolFacts {
                 mint_authority: authorities.0,
                 freeze_authority: authorities.1,
                 transfer_fee_bps: fee_bps(base, p.slot.0 / SLOTS_PER_EPOCH),
+                base_token_2022: t22,
                 slot: p.slot,
             }
         }
@@ -749,6 +754,7 @@ pub fn facts(snapshot: &PoolSnapshot, base: &MintInfo) -> PoolFacts {
             mint_authority: true,
             freeze_authority: true,
             transfer_fee_bps: None,
+            base_token_2022: t22,
             slot: Slot(0),
         },
     }

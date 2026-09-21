@@ -52,6 +52,7 @@ pub fn pool_facts(mint: Pubkey, quote: Pubkey) -> PoolFacts {
         mint_authority: false,
         freeze_authority: false,
         transfer_fee_bps: Some(0),
+        base_token_2022: false,
         slot: Slot(1),
     }
 }

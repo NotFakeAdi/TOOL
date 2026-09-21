@@ -241,6 +241,22 @@ impl<T> Wallets<T> {
         out
     }
 
+    /// Whether a wallet could start work now: known, healthy and idle.
+    #[must_use]
+    pub fn available(&self, wallet: WalletId) -> bool {
+        self.actors
+            .get(&wallet)
+            .is_some_and(|a| a.inflight.is_none() && a.health == WalletHealth::Healthy)
+    }
+
+    /// Put work taken by [`Self::ready`] back at the head of its queue (a
+    /// multi-wallet group waiting for its other wallets).
+    pub fn requeue_front(&mut self, wallet: WalletId, queued: Queued<T>) {
+        if let Some(a) = self.actors.get_mut(&wallet) {
+            a.queue.push_front(queued);
+        }
+    }
+
     /// Drain everything queued for a wallet (kill, isolation, flatten).
     pub fn drain(&mut self, wallet: WalletId) -> Vec<Queued<T>> {
         self.actors

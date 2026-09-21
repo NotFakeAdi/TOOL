@@ -6,13 +6,16 @@
 //! ```
 //!
 //! It never bypasses risk: the only way out as approved is a reservation the
-//! risk engine granted. Atomic groups (arbitrage legs) are approved whole or
-//! not at all; a partially reserved group releases what it holds.
+//! risk engine granted. Atomic groups (arbitrage legs, multi-wallet bundles)
+//! are approved whole or not at all; a partially reserved group releases
+//! what it holds. A group may span wallets: each leg is reserved against its
+//! own wallet.
 //!
 //! Ranking is deterministic and stated: exits before entries (reducing
 //! exposure first), then configured strategy priority, then the older
 //! trigger, then intent id. Two entries for the same wallet and mint in one
-//! batch conflict; the lower-ranked one is rejected rather than stacked.
+//! batch conflict, a group's legs included; the lower-ranked one is
+//! rejected rather than stacked.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,7 +173,7 @@ impl OpportunityEngine {
             }
         }
 
-        // Groups: complete, one wallet, contiguous legs; else all rejected.
+        // Groups: complete, contiguous legs; else all rejected.
         let mut groups: BTreeMap<IntentId, Vec<Candidate>> = BTreeMap::new();
         let mut singles = Vec::new();
         for c in valid {
@@ -188,10 +191,7 @@ impl OpportunityEngine {
                     c.intent
                         .group
                         .is_some_and(|g| usize::from(g.index) == i && g.count == count)
-                })
-                && legs
-                    .iter()
-                    .all(|c| c.intent.wallet == legs[0].intent.wallet);
+                });
             if complete {
                 units.push(legs);
             } else {
@@ -212,15 +212,19 @@ impl OpportunityEngine {
         // for the same pair in the same batch is refused.
         let mut claimed: BTreeMap<(WalletId, Pubkey), IntentId> = BTreeMap::new();
         for unit in units {
-            let first = &unit[0].intent;
-            if first.group.is_none() && first.side == Side::Buy {
-                let key = (first.wallet, first.base_mint);
-                if let Some(kept) = claimed.get(&key) {
+            let clash = unit.iter().find_map(|c| {
+                (c.intent.side == Side::Buy)
+                    .then(|| claimed.get(&(c.intent.wallet, c.intent.base_mint)))
+                    .flatten()
+                    .copied()
+            });
+            if let Some(kept) = clash {
+                for c in &unit {
                     batch
                         .rejected
-                        .push((first.intent_id, Rejection::Conflict { kept: *kept }));
-                    continue;
+                        .push((c.intent.intent_id, Rejection::Conflict { kept }));
                 }
+                continue;
             }
             let mut held: Vec<Approved> = Vec::new();
             let mut failure = None;
@@ -438,5 +442,62 @@ mod tests {
                 .any(|(_, x)| *x == Rejection::GroupLegRejected)
         );
         assert_eq!(r.open_count(), 0);
+    }
+
+    #[test]
+    fn a_group_may_span_wallets_and_its_entries_do_not_stack() {
+        let mut e = OpportunityEngine::default();
+        let mut r = risk();
+        let g = IntentId::derive(&StrategyId("sniper".into()), &[1], 0, 0);
+        let legs: Vec<Candidate> = [4u32, 5]
+            .iter()
+            .enumerate()
+            .map(|(i, &wallet)| {
+                let mut x = intent(
+                    "sniper",
+                    wallet,
+                    7,
+                    Side::Buy,
+                    40 + u8::try_from(i).unwrap(),
+                );
+                x.group = Some(LegOf {
+                    group: g,
+                    index: u8::try_from(i).unwrap(),
+                    count: 2,
+                });
+                c(x)
+            })
+            .collect();
+        let b = e.process(legs.clone(), &Inputs, &mut r);
+        assert_eq!(b.approved.len(), 2, "{:?}", b.rejected);
+        assert_eq!(
+            b.approved
+                .iter()
+                .map(|a| a.intent.wallet)
+                .collect::<Vec<_>>(),
+            vec![WalletId(4), WalletId(5)],
+            "each leg keeps its own wallet and reservation"
+        );
+        assert_eq!(r.open_count(), 2);
+
+        // A higher-ranked single entry for one of the group's pairs, in the
+        // same batch: the group is refused whole rather than stacked.
+        let mut e = OpportunityEngine::default();
+        let mut r = risk();
+        let mut single = intent("sniper", 5, 7, Side::Buy, 1);
+        single.trigger_slot = Slot(0);
+        let mut batch = vec![c(single)];
+        batch.extend(legs);
+        let b = e.process(batch, &Inputs, &mut r);
+        assert_eq!(b.approved.len(), 1);
+        assert!(b.approved[0].intent.group.is_none());
+        assert_eq!(
+            b.rejected
+                .iter()
+                .filter(|(_, x)| matches!(x, Rejection::Conflict { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(r.open_count(), 1, "nothing held for the refused group");
     }
 }

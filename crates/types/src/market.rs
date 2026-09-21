@@ -64,6 +64,8 @@ pub struct PoolFacts {
     /// Token-2022 transfer fee on the base mint, bps now in force; `Some(0)`
     /// when the mint has none.
     pub transfer_fee_bps: Option<u16>,
+    /// Base mint is owned by the Token-2022 program.
+    pub base_token_2022: bool,
     /// Slot of the newest account the facts were built from.
     pub slot: Slot,
 }
@@ -126,6 +128,12 @@ pub struct TokenFacts {
     pub buys: Option<u32>,
     /// Sells observed.
     pub sells: Option<u32>,
+    /// Base units held by the ten largest observed holders other than the
+    /// token's own pools; `None` before any balance was observed.
+    pub top_holders_units: Option<u64>,
+    /// Base units the creator was last observed holding; `None` when the
+    /// creator or every balance is unknown.
+    pub creator_units: Option<u64>,
 }
 
 /// How a wallet behaves, inferred from observed trades.

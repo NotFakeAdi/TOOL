@@ -302,33 +302,36 @@ pub fn pnl_bps(value: u128, cost: u128) -> Option<i32> {
 }
 
 /// Positions an executor opened, and their exits: one exit in flight per
-/// mint, retried after a rejection, cleared by the sell's fill.
+/// wallet and mint, retried after a rejection, cleared by the sell's fill.
+/// A mint several wallets hold is exited by each of them.
 #[derive(Clone, Debug, Default)]
 pub struct ExitBook {
-    open: BTreeMap<IntentId, (Pubkey, Side)>,
-    held: BTreeSet<Pubkey>,
-    exiting: BTreeSet<Pubkey>,
+    open: BTreeMap<IntentId, (WalletId, Pubkey, Side)>,
+    held: BTreeSet<(WalletId, Pubkey)>,
+    exiting: BTreeSet<(WalletId, Pubkey)>,
 }
 
 impl ExitBook {
     /// Record an emitted intent.
     pub fn opened(&mut self, intent: &SwapIntent) {
-        self.open
-            .insert(intent.intent_id, (intent.base_mint, intent.side));
+        self.open.insert(
+            intent.intent_id,
+            (intent.wallet, intent.base_mint, intent.side),
+        );
         if intent.side == Side::Sell {
-            self.exiting.insert(intent.base_mint);
+            self.exiting.insert((intent.wallet, intent.base_mint));
         }
     }
 
     /// A fill arrived.
     pub fn filled(&mut self, intent_id: &IntentId) {
         match self.open.remove(intent_id) {
-            Some((mint, Side::Buy)) => {
-                self.held.insert(mint);
+            Some((wallet, mint, Side::Buy)) => {
+                self.held.insert((wallet, mint));
             }
-            Some((mint, Side::Sell)) => {
-                self.exiting.remove(&mint);
-                self.held.remove(&mint);
+            Some((wallet, mint, Side::Sell)) => {
+                self.exiting.remove(&(wallet, mint));
+                self.held.remove(&(wallet, mint));
             }
             None => {}
         }
@@ -336,20 +339,34 @@ impl ExitBook {
 
     /// An intent was rejected before execution.
     pub fn rejected(&mut self, intent_id: &IntentId) {
-        if let Some((mint, Side::Sell)) = self.open.remove(intent_id) {
-            self.exiting.remove(&mint);
+        if let Some((wallet, mint, Side::Sell)) = self.open.remove(intent_id) {
+            self.exiting.remove(&(wallet, mint));
         }
     }
 
-    /// Whether a buy or position exists for `mint`.
+    /// Whether a buy or position exists for `mint` in any wallet.
     #[must_use]
     pub fn involved(&self, mint: &Pubkey) -> bool {
-        self.held.contains(mint) || self.open.values().any(|(m, _)| m == mint)
+        self.held.iter().any(|(_, m)| m == mint) || self.open.values().any(|(_, m, _)| m == mint)
     }
 
-    /// Exit intents for held positions whose rule fires. A position the
-    /// engine cannot price still honours time stops (its PnL is taken as
-    /// flat, which fires neither take-profit nor stop-loss).
+    /// Mints held, or being bought, by any wallet.
+    #[must_use]
+    pub fn open_positions(&self) -> usize {
+        let mut mints: BTreeSet<&Pubkey> = self.held.iter().map(|(_, m)| m).collect();
+        mints.extend(
+            self.open
+                .values()
+                .filter(|(_, _, side)| *side == Side::Buy)
+                .map(|(_, m, _)| m),
+        );
+        mints.len()
+    }
+
+    /// Exit intents for held positions whose rule fires, one per wallet
+    /// holding the mint. A position the engine cannot price still honours
+    /// time stops (its PnL is taken as flat, which fires neither take-profit
+    /// nor stop-loss).
     pub fn exits(
         &mut self,
         strategy: &StrategyId,
@@ -360,50 +377,48 @@ impl ExitBook {
     ) -> Vec<SwapIntent> {
         let now = view.slot();
         let mut out = Vec::new();
-        for mint in self.held.clone() {
-            if self.exiting.contains(&mint) {
+        for (wallet, mint) in self.held.clone() {
+            if self.exiting.contains(&(wallet, mint)) || !wallets.contains(&wallet) {
                 continue;
             }
-            for wallet in wallets {
-                let Some(position) = view.position(*wallet, &mint) else {
-                    continue;
-                };
-                let Ok(units) = u64::try_from(position.units) else {
-                    continue;
-                };
-                let Some(pool) = view.pools_for_mint(&mint).into_iter().find(|f| f.tradable) else {
-                    continue;
-                };
-                let Some(quote) = view.quote(&pool.pool, Side::Sell, units, caps.slippage_bps)
-                else {
-                    continue;
-                };
-                let pnl =
-                    pnl_bps(u128::from(quote.amount_out), position.cost_lamports).unwrap_or(0);
-                let held_for = now.0.saturating_sub(position.opened_slot.0);
-                if policy.should_exit(pnl, held_for).is_none() {
-                    continue;
-                }
-                let mut key = Vec::with_capacity(41);
-                key.extend_from_slice(mint.as_bytes());
-                key.extend_from_slice(&position.opened_slot.0.to_le_bytes());
-                key.push(0xE0);
-                let intent = swap_intent(
-                    strategy,
-                    *wallet,
-                    mint,
-                    &quote,
-                    (pool.base_decimals, pool.quote_decimals),
-                    caps,
-                    Trigger {
-                        key: &key,
-                        slot: now,
-                    },
-                );
-                self.opened(&intent);
-                out.push(intent);
-                break;
+            let Some(position) = view.position(wallet, &mint) else {
+                continue;
+            };
+            let Ok(units) = u64::try_from(position.units) else {
+                continue;
+            };
+            let Some(pool) = view.pools_for_mint(&mint).into_iter().find(|f| f.tradable) else {
+                continue;
+            };
+            let Some(quote) = view.quote(&pool.pool, Side::Sell, units, caps.slippage_bps) else {
+                continue;
+            };
+            let pnl = pnl_bps(u128::from(quote.amount_out), position.cost_lamports).unwrap_or(0);
+            let held_for = now.0.saturating_sub(position.opened_slot.0);
+            if policy.should_exit(pnl, held_for).is_none() {
+                continue;
             }
+            // The wallet is part of the trigger: two wallets exiting the same
+            // mint opened in the same slot are two intents.
+            let mut key = Vec::with_capacity(45);
+            key.extend_from_slice(mint.as_bytes());
+            key.extend_from_slice(&position.opened_slot.0.to_le_bytes());
+            key.push(0xE0);
+            key.extend_from_slice(&wallet.0.to_le_bytes());
+            let intent = swap_intent(
+                strategy,
+                wallet,
+                mint,
+                &quote,
+                (pool.base_decimals, pool.quote_decimals),
+                caps,
+                Trigger {
+                    key: &key,
+                    slot: now,
+                },
+            );
+            self.opened(&intent);
+            out.push(intent);
         }
         out
     }

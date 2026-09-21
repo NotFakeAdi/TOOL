@@ -80,6 +80,7 @@ export interface PoolRow {
   tradable: boolean;
   sellable: string;
   transfer_fee_bps: number | null;
+  token_2022: boolean;
 }
 
 export interface RouteAnalytics {
@@ -143,6 +144,8 @@ export interface TokenView {
   buys: number | null;
   sells: number | null;
   top_holders: [[string, number][], number] | null;
+  top_holders_supply_bps: number | null;
+  creator_supply_bps: number | null;
   pools: PoolRow[];
 }
 

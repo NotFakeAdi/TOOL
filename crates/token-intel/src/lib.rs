@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tool_types::{MarketEvent, MarketPayload, ProtocolId, Pubkey, Slot, TokenFacts};
 
+/// Holders counted in the concentration figure.
+pub const TOP_HOLDERS: usize = 10;
+
 #[derive(Clone, Debug, Default)]
 struct Mint {
     creator: Option<Pubkey>,
@@ -138,6 +141,24 @@ impl TokenIntel {
             };
         };
         let traded = m.launched.is_some() || m.buys + m.sells > 0;
+        // The token's own pools hold most of its supply early on; they are
+        // not holders in the concentration sense.
+        let top_holders_units = m.balances.as_ref().map(|b| {
+            let mut amounts: Vec<u64> = b
+                .iter()
+                .filter(|(owner, _)| self.pools.get(*owner) != Some(mint))
+                .map(|(_, amount)| *amount)
+                .collect();
+            amounts.sort_unstable_by(|a, b| b.cmp(a));
+            amounts
+                .iter()
+                .take(TOP_HOLDERS)
+                .fold(0u64, |a, x| a.saturating_add(*x))
+        });
+        let creator_units = match (m.creator, m.balances.as_ref()) {
+            (Some(creator), Some(b)) => Some(b.get(&creator).copied().unwrap_or(0)),
+            _ => None,
+        };
         TokenFacts {
             mint: *mint,
             creator: m.creator,
@@ -150,6 +171,8 @@ impl TokenIntel {
             creator_prior_migrations: m.creator_prior.map(|p| p.1),
             buys: traded.then_some(m.buys),
             sells: traded.then_some(m.sells),
+            top_holders_units,
+            creator_units,
         }
     }
 
@@ -282,5 +305,43 @@ mod tests {
         );
         let (top, share) = intel.top_holders(&mint, 1).unwrap();
         assert_eq!((top[0].1, share), (900, 9_000));
+    }
+
+    #[test]
+    fn concentration_counts_the_largest_holders_but_not_the_tokens_own_pool() {
+        let mut intel = TokenIntel::new();
+        intel.observe(&created(1, 1, 50));
+        let mint = Pubkey::new([1; 32]);
+        let f = intel.facts(&mint);
+        assert_eq!(
+            (f.top_holders_units, f.creator_units),
+            (None, None),
+            "no balance observed: unknown, not zero"
+        );
+        // The curve (the pool) holds most of the supply; it is not a holder.
+        intel.observe_balance(mint, Pubkey::new([101; 32]), 800_000);
+        for i in 0..12u8 {
+            intel.observe_balance(mint, Pubkey::new([10 + i; 32]), 1_000 + u64::from(i));
+        }
+        let f = intel.facts(&mint);
+        let expected: u64 = (2..12u64).map(|i| 1_000 + i).sum();
+        assert_eq!(
+            f.top_holders_units,
+            Some(expected),
+            "ten largest, pool excluded"
+        );
+        assert_eq!(
+            f.creator_units,
+            Some(0),
+            "balances observed and the creator holds none"
+        );
+        intel.observe_balance(mint, Pubkey::new([50; 32]), 5_000);
+        let f = intel.facts(&mint);
+        assert_eq!(f.creator_units, Some(5_000));
+        assert_eq!(
+            f.top_holders_units,
+            Some(expected - 1_002 + 5_000),
+            "the creator is a holder like any other"
+        );
     }
 }

@@ -68,6 +68,10 @@ struct Chain {
     executions: Cell<u32>,
     submissions: Cell<u32>,
     routes: RefCell<Vec<RouteId>>,
+    /// When set, the next submission is accepted and never executed, nor
+    /// is any later send of the same signatures: a dropped transaction.
+    drop_next: Cell<bool>,
+    dropped: RefCell<BTreeSet<Signature>>,
 }
 
 impl Chain {
@@ -92,7 +96,19 @@ impl Chain {
             executions: Cell::new(0),
             submissions: Cell::new(0),
             routes: RefCell::new(Vec::new()),
+            drop_next: Cell::new(false),
+            dropped: RefCell::new(BTreeSet::new()),
         }
+    }
+
+    /// Another wallet, funded like the first.
+    fn fund(&self, wallet: Pubkey) {
+        self.vm
+            .borrow_mut()
+            .svm
+            .airdrop(&to_address(&wallet), START_SOL)
+            .unwrap();
+        self.touched.borrow_mut().insert(wallet);
     }
 
     fn slot(vm: &Vm) -> Slot {
@@ -240,7 +256,15 @@ impl Router for Chain {
     fn submit(&self, route: RouteId, members: &[SignedMember]) -> Result<Option<String>, RpcError> {
         self.submissions.set(self.submissions.get() + 1);
         self.routes.borrow_mut().push(route);
+        if self.drop_next.replace(false) {
+            self.dropped
+                .borrow_mut()
+                .extend(members.iter().map(|m| m.signature));
+        }
         for m in members {
+            if self.dropped.borrow().contains(&m.signature) {
+                continue;
+            }
             self.execute(&m.bytes)
                 .map_err(|reason| RpcError::Transport {
                     method: "litesvm".into(),
@@ -363,11 +387,15 @@ fn market(snapshot: &Snapshot, mint: Pubkey) -> MarketState {
     s
 }
 
-fn sniper(tip: u64, exit_slots: u64) -> Sniper {
-    Sniper::new(SniperConfig {
+fn sniper_config(tip: u64, exit_slots: u64, bundle: bool) -> SniperConfig {
+    SniperConfig {
         id: StrategyId("sniper".into()),
         mode: Mode::Live,
-        wallets: vec![WalletId(1)],
+        wallets: if bundle {
+            vec![WalletId(1), WalletId(2)]
+        } else {
+            vec![WalletId(1)]
+        },
         protocols: vec![ProtocolId::PumpFun],
         quote_mints: vec![WSOL_MINT],
         spend: 10_000_000,
@@ -383,6 +411,13 @@ fn sniper(tip: u64, exit_slots: u64) -> Sniper {
         require_no_mint_authority: true,
         require_no_freeze_authority: true,
         max_transfer_fee_bps: 0,
+        allow_token_2022: true,
+        max_top_holders_bps: None,
+        max_creator_bps: None,
+        min_token_age_slots: None,
+        max_token_age_slots: None,
+        max_open_positions: None,
+        multi_wallet_bundle: bundle,
         slippage_bps: 500,
         fee_cap: Lamports::new(100_000),
         tip_cap: Lamports::new(tip),
@@ -391,7 +426,7 @@ fn sniper(tip: u64, exit_slots: u64) -> Sniper {
         max_stream_lag_slots: 5,
         max_pending_slots: 5,
         exit: ExitPolicy::new(vec![ExitRule::TimeStop { slots: exit_slots }]),
-    })
+    }
 }
 
 fn launch(slot: u64, mint: Pubkey) -> MarketEvent {
@@ -428,11 +463,21 @@ struct Setup<'a> {
     kill_file: Option<PathBuf>,
     exit_slots: u64,
     metrics: Arc<Metrics>,
+    /// A second wallet, and the sniper buying with both in one bundle.
+    bundle: bool,
+    max_attempts: u32,
+    /// Strategies in place of the default sniper.
+    strategies: Option<Vec<SniperConfig>>,
 }
 
 /// A signing seed that looks like a real one, so a leak scan can find it.
 fn seed() -> [u8; 32] {
     *blake3::hash(b"tool e2e wallet seed").as_bytes()
+}
+
+/// The second wallet of the multi-wallet tests.
+fn seed2() -> [u8; 32] {
+    *blake3::hash(b"tool e2e second wallet seed").as_bytes()
 }
 
 fn engine(s: Setup<'_>) -> Engine<FileSyncer> {
@@ -449,11 +494,40 @@ fn engine_with<S: Syncer>(s: Setup<'_>, syncer: S) -> Engine<S> {
         kill_file,
         exit_slots,
         metrics,
+        bundle,
+        max_attempts,
+        strategies,
     } = s;
+    let strategies = strategies
+        .unwrap_or_else(|| vec![sniper_config(tip, exit_slots, bundle)])
+        .into_iter()
+        .map(|c| StrategySlot {
+            strategy: Box::new(Sniper::new(c)),
+            configured: Mode::Live,
+        })
+        .collect();
+    let mut wallets = vec![WalletSpec {
+        id: WalletId(1),
+        pubkey: wallet,
+        label: "w1".into(),
+        max_mode: Mode::Live,
+        max_queue: 4,
+    }];
+    let mut keys = vec![SigningKey::from_seed(&seed())];
+    if bundle {
+        wallets.push(WalletSpec {
+            id: WalletId(2),
+            pubkey: SigningKey::from_seed(&seed2()).pubkey(),
+            label: "w2".into(),
+            max_mode: Mode::Live,
+            max_queue: 4,
+        });
+        keys.push(SigningKey::from_seed(&seed2()));
+    }
     Engine::new(EngineParts {
         config: EngineConfig {
             engine_id: "e2e".into(),
-            max_attempts: 1,
+            max_attempts,
             queue_ttl_slots: 50,
             stuck_slots: 1_000,
             fee: tool_engine::builder::FeeInputs {
@@ -472,22 +546,13 @@ fn engine_with<S: Syncer>(s: Setup<'_>, syncer: S) -> Engine<S> {
             ledger_path: Some(dir.join("ledger.bin")),
         },
         state: market(snapshot, mint),
-        strategies: vec![StrategySlot {
-            strategy: Box::new(sniper(tip, exit_slots)),
-            configured: Mode::Live,
-        }],
+        strategies,
         limits: RiskLimits::canary(),
         priorities: BTreeMap::new(),
-        wallets: vec![WalletSpec {
-            id: WalletId(1),
-            pubkey: wallet,
-            label: "w1".into(),
-            max_mode: Mode::Live,
-            max_queue: 4,
-        }],
+        wallets,
         journal: FileJournal::open(dir.join("journal.bin"), syncer).unwrap(),
         signer: Some(LocalSigner::new(
-            vec![SigningKey::from_seed(&seed())],
+            keys,
             RateLimit {
                 max_signatures: 10,
                 window_slots: 1_000,
@@ -548,6 +613,9 @@ fn round_trip(tip: u64, name: &str) -> Done {
         kill_file: None,
         exit_slots: 3,
         metrics: metrics.clone(),
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
     });
     e.open_live_wallet(WalletId(1), &chain).unwrap();
 
@@ -713,6 +781,9 @@ fn a_restart_replays_the_ledger_and_re_signs_nothing() {
         kill_file: None,
         exit_slots: 3,
         metrics: Arc::new(Metrics::new()),
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
     });
     let journal = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
     assert_eq!(journal.torn_tail_bytes, 0);
@@ -860,6 +931,9 @@ fn the_kill_file_stops_signing_within_one_tick_with_no_bus_or_api() {
         kill_file: Some(kill.clone()),
         exit_slots: 3,
         metrics: Arc::new(Metrics::new()),
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
     });
     e.open_live_wallet(WalletId(1), &chain).unwrap();
     e.on_market_event(&launch(slot, mint));
@@ -911,6 +985,9 @@ fn an_injected_balance_discrepancy_halts_the_wallet() {
         kill_file: None,
         exit_slots: 20,
         metrics: Arc::new(Metrics::new()),
+        bundle: false,
+        max_attempts: 1,
+        strategies: None,
     });
     e.open_live_wallet(WalletId(1), &chain).unwrap();
     e.on_market_event(&launch(slot, mint));
@@ -1000,6 +1077,9 @@ fn crash_and_restart(n: u32, name: &str) -> (Chain, PathBuf, Engine<FileSyncer>,
             kill_file: None,
             exit_slots: 1_000,
             metrics: Arc::new(Metrics::new()),
+            bundle: false,
+            max_attempts: 1,
+            strategies: None,
         }
     }
     {
@@ -1113,4 +1193,281 @@ fn a_crash_between_the_terminal_record_and_settlement_settles_after_restart() {
         "{:?}",
         status.log
     );
+}
+
+/// Each wallet's settlement against the VM: tokens and SOL to the unit.
+fn assert_wallet_matches_chain(
+    chain: &Chain,
+    ledger: &[tool_ledger::SettlementRecord],
+    id: WalletId,
+    wallet: &Pubkey,
+    mint: &Pubkey,
+) {
+    let records: Vec<_> = ledger.iter().filter(|r| r.wallet == id).collect();
+    assert!(!records.is_empty(), "wallet {} settled", id.0);
+    let tokens: i128 = records
+        .iter()
+        .map(|r| r.effects.tokens.get(mint).copied().unwrap_or(0))
+        .sum();
+    assert_eq!(
+        tokens,
+        chain.token_balance_of(wallet, mint),
+        "ledger units = VM units, wallet {}",
+        id.0
+    );
+    let sol: i128 = records.iter().map(|r| r.effects.sol_delta).sum();
+    assert_eq!(
+        i128::from(START_SOL) + sol,
+        i128::from(chain.vm.borrow().lamports(wallet)),
+        "ledger SOL = VM SOL, wallet {}",
+        id.0
+    );
+}
+
+#[test]
+fn a_two_wallet_bundle_buys_atomically_then_each_wallet_settles_reconciles_and_exits() {
+    let (dir, snapshot, mint, w1, chain) = setup("two-wallets");
+    let w2 = SigningKey::from_seed(&seed2()).pubkey();
+    chain.fund(w2);
+    let slot = snapshot.context_slot;
+    let tip = 10_000;
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet: w1,
+        tip,
+        kill_file: None,
+        exit_slots: 3,
+        metrics: Arc::new(Metrics::new()),
+        bundle: true,
+        max_attempts: 1,
+        strategies: None,
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    e.open_live_wallet(WalletId(2), &chain).unwrap();
+
+    // One launch: one bundle, one transaction per wallet, each signed by its
+    // own key (the VM verifies every signature).
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    assert_eq!(chain.submissions.get(), 1, "{:?}", e.status().log);
+    assert_eq!(chain.executions.get(), 2, "both legs executed");
+    assert_eq!(*chain.routes.borrow(), vec![RouteId::JitoBundle]);
+    let payers: BTreeSet<Pubkey> = chain
+        .landed
+        .borrow()
+        .values()
+        .map(|tx| tx.account_keys[0])
+        .collect();
+    assert_eq!(
+        payers,
+        BTreeSet::from([w1, w2]),
+        "each leg paid by its own wallet"
+    );
+    chain.advance();
+    e.tick(Slot(slot + 2), Some(&chain));
+    let status = e.status();
+    assert_eq!(status.attempts.len(), 1, "{:?}", status.log);
+    assert_eq!(status.attempts[0].outcome, "landed_ok", "{:?}", status.log);
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+
+    let ledger = LedgerStore::scan(dir.join("ledger.bin")).unwrap().records;
+    assert_eq!(ledger.len(), 2, "one settlement per wallet");
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(1), &w1, &mint);
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(2), &w2, &mint);
+    let tips: Vec<(u32, u64)> = ledger
+        .iter()
+        .map(|r| (r.wallet.0, r.effects.tips))
+        .collect();
+    assert!(
+        tips.contains(&(1, 0)) && tips.contains(&(2, tip)),
+        "the tip rides in the last leg, paid by the last wallet: {tips:?}"
+    );
+    for row in &status.wallets {
+        let address = if row.id == 1 { w1 } else { w2 };
+        assert_eq!(
+            row.live_sol,
+            Some(i128::from(chain.vm.borrow().lamports(&address))),
+            "book = chain, wallet {}",
+            row.id
+        );
+    }
+    assert_eq!(
+        status.live_pnl.unpriced.len(),
+        2,
+        "one open position per wallet"
+    );
+
+    // Exit by rule: each wallet sells its own position, independently.
+    e.on_slot(Slot(slot + 6));
+    e.tick(Slot(slot + 6), Some(&chain));
+    assert_eq!(chain.executions.get(), 4, "{:?}", e.status().log);
+    chain.advance();
+    e.tick(Slot(slot + 7), Some(&chain));
+    e.tick(Slot(slot + 8), Some(&chain));
+    let status = e.status();
+    assert_eq!(
+        status
+            .attempts
+            .iter()
+            .filter(|a| a.outcome == "landed_ok")
+            .count(),
+        3,
+        "{:?}",
+        status.log
+    );
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+    assert_eq!(chain.token_balance_of(&w1, &mint), 0);
+    assert_eq!(chain.token_balance_of(&w2, &mint), 0);
+    assert!(status.live_pnl.unpriced.is_empty(), "both positions closed");
+    let ledger = LedgerStore::scan(dir.join("ledger.bin")).unwrap().records;
+    assert_eq!(ledger.len(), 4);
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(1), &w1, &mint);
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(2), &w2, &mint);
+}
+
+#[test]
+fn a_multi_wallet_group_waits_while_a_co_wallet_is_busy_then_runs_as_one_bundle() {
+    let (dir, snapshot, mint, w1, chain) = setup("co-wallet-busy");
+    let w2 = SigningKey::from_seed(&seed2()).pubkey();
+    chain.fund(w2);
+    let slot = snapshot.context_slot;
+    // Wallet 2 buys alone at once; the bundle over both wallets waits two
+    // slots after the launch.
+    let mut solo = sniper_config(0, 1_000, false);
+    solo.id = StrategyId("solo".into());
+    solo.wallets = vec![WalletId(2)];
+    let mut group = sniper_config(10_000, 1_000, true);
+    group.min_token_age_slots = Some(2);
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet: w1,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 1_000,
+        metrics: Arc::new(Metrics::new()),
+        bundle: true,
+        max_attempts: 1,
+        strategies: Some(vec![solo, group]),
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    e.open_live_wallet(WalletId(2), &chain).unwrap();
+
+    // The solo buy is sent and dropped: wallet 2 stays busy.
+    chain.drop_next.set(true);
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    assert_eq!(chain.executions.get(), 0);
+    assert_eq!(
+        *chain.routes.borrow(),
+        vec![RouteId::Rpc],
+        "{:?}",
+        e.status().log
+    );
+
+    // The group is approved; wallet 1 is idle but does not start it alone.
+    e.on_slot(Slot(slot + 3));
+    e.tick(Slot(slot + 3), Some(&chain));
+    e.tick(Slot(slot + 4), Some(&chain));
+    assert!(
+        chain.routes.borrow().iter().all(|r| *r == RouteId::Rpc),
+        "the group waits: {:?}",
+        e.status().log
+    );
+    let status = e.status();
+    let first = status.wallets.iter().find(|w| w.id == 1).unwrap();
+    assert!(first.inflight.is_none(), "wallet 1 started nothing");
+    assert_eq!(first.queued, 1, "the group waits at the head of its queue");
+    assert_eq!(chain.executions.get(), 0);
+
+    // The solo attempt expires; the next round runs the group as one bundle.
+    chain.height.set(chain.height.get() + 200);
+    chain.advance();
+    e.tick(Slot(slot + 5), Some(&chain));
+    e.tick(Slot(slot + 6), Some(&chain));
+    assert!(
+        chain.routes.borrow().contains(&RouteId::JitoBundle),
+        "{:?}",
+        e.status().log
+    );
+    assert_eq!(
+        chain.executions.get(),
+        2,
+        "the bundle's two legs, nothing else"
+    );
+    chain.advance();
+    e.tick(Slot(slot + 7), Some(&chain));
+    let status = e.status();
+    let outcomes: Vec<&str> = status.attempts.iter().map(|a| a.outcome.as_str()).collect();
+    assert!(
+        outcomes.contains(&"expired") && outcomes.contains(&"landed_ok"),
+        "{outcomes:?}"
+    );
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+    let ledger = LedgerStore::scan(dir.join("ledger.bin")).unwrap().records;
+    assert_eq!(
+        ledger.len(),
+        2,
+        "the dropped buy never landed; the bundle did"
+    );
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(1), &w1, &mint);
+    assert_wallet_matches_chain(&chain, &ledger, WalletId(2), &w2, &mint);
+}
+
+#[test]
+fn an_expired_attempt_retried_and_landed_is_still_exited_by_its_strategy() {
+    let (dir, snapshot, mint, wallet, chain) = setup("expiry-retry");
+    let slot = snapshot.context_slot;
+    let mut e = engine(Setup {
+        dir: &dir,
+        snapshot: &snapshot,
+        mint,
+        wallet,
+        tip: 0,
+        kill_file: None,
+        exit_slots: 3,
+        metrics: Arc::new(Metrics::new()),
+        bundle: false,
+        max_attempts: 2,
+        strategies: None,
+    });
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    chain.drop_next.set(true);
+    e.on_market_event(&launch(slot, mint));
+    e.tick(Slot(slot + 1), Some(&chain));
+    assert_eq!((chain.submissions.get(), chain.executions.get()), (1, 0));
+
+    // Past its last valid block height: expired, then retried as a new
+    // attempt that lands.
+    chain.height.set(chain.height.get() + 200);
+    chain.advance();
+    e.tick(Slot(slot + 2), Some(&chain));
+    e.tick(Slot(slot + 3), Some(&chain));
+    assert_eq!(chain.executions.get(), 1, "{:?}", e.status().log);
+    chain.advance();
+    e.tick(Slot(slot + 4), Some(&chain));
+    let status = e.status();
+    let outcomes: Vec<&str> = status.attempts.iter().map(|a| a.outcome.as_str()).collect();
+    // Newest first.
+    assert_eq!(outcomes, vec!["landed_ok", "expired"], "{:?}", status.log);
+    assert_eq!(status.live_pnl.unpriced.len(), 1);
+
+    // The strategy was still expecting the fill: its time stop exits.
+    e.on_slot(Slot(slot + 9));
+    e.tick(Slot(slot + 9), Some(&chain));
+    assert_eq!(
+        chain.executions.get(),
+        2,
+        "exited by rule: {:?}",
+        e.status().log
+    );
+    chain.advance();
+    e.tick(Slot(slot + 10), Some(&chain));
+    e.tick(Slot(slot + 11), Some(&chain));
+    assert_eq!(chain.token_balance_of(&wallet, &mint), 0, "sold out");
+    assert!(e.status().live_pnl.unpriced.is_empty());
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
 }

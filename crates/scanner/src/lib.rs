@@ -212,6 +212,7 @@ mod tests {
             mint_authority: false,
             freeze_authority: false,
             transfer_fee_bps: Some(0),
+            base_token_2022: false,
             slot: Slot(1),
         })
     }
