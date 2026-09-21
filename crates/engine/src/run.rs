@@ -312,8 +312,16 @@ pub fn apply<S: Syncer>(engine: &mut Engine<S>, event: IngestEvent) -> Option<Sl
             }
             None
         }
-        IngestEvent::Slot { slot } | IngestEvent::BlockMeta { slot, .. } => {
+        IngestEvent::Slot { slot } => {
             engine.on_slot(slot);
+            Some(slot)
+        }
+        IngestEvent::BlockMeta {
+            slot,
+            block_height,
+            blockhash,
+        } => {
+            engine.on_block_meta(slot, block_height, blockhash);
             Some(slot)
         }
         IngestEvent::Market(event) => {

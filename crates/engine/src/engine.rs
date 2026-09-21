@@ -69,6 +69,14 @@ pub trait Cluster {
     /// # Errors
     /// [`RpcError`].
     fn holdings(&self, wallet: &Pubkey) -> Result<Holdings, RpcError>;
+    /// Holdings with the slot they reflect, when the source reports it. A
+    /// transaction that landed at or before that slot is already in them.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    fn holdings_at(&self, wallet: &Pubkey) -> Result<(Holdings, Option<Slot>), RpcError> {
+        Ok((self.holdings(wallet)?, None))
+    }
     /// Confirmation reads.
     fn chain(&self) -> &dyn ChainView;
     /// Submission.
@@ -124,7 +132,53 @@ pub struct Work {
     pub attempt: u32,
 }
 
+/// What settlement needs of one leg; rebuilt from the plan record after a
+/// restart, when the reservation-bearing work is gone.
+#[derive(Clone, Copy, Debug)]
+struct SettleLeg {
+    mint: Pubkey,
+    side: Side,
+    intent: IntentId,
+    wallet: WalletId,
+}
+
+impl SettleLeg {
+    fn of(work: &Work) -> Vec<Self> {
+        work.legs
+            .iter()
+            .map(|l| Self {
+                mint: l.intent.base_mint,
+                side: l.intent.side,
+                intent: l.intent.intent_id,
+                wallet: l.intent.wallet,
+            })
+            .collect()
+    }
+
+    /// Legs from a plan record's summary.
+    fn from_plan(payload: &[u8]) -> Option<Vec<Self>> {
+        let doc: serde_json::Value = serde_json::from_slice(payload).ok()?;
+        doc["summary"]["legs"]
+            .as_array()?
+            .iter()
+            .map(|l| {
+                Some(Self {
+                    mint: tool_chain_tx::pubkey_from_base58(l["mint"].as_str()?).ok()?,
+                    side: match l["side"].as_str()? {
+                        "Buy" => Side::Buy,
+                        "Sell" => Side::Sell,
+                        _ => return None,
+                    },
+                    intent: IntentId::from_hex(l["intent"].as_str()?)?,
+                    wallet: WalletId(u32::try_from(l["wallet"].as_u64()?).ok()?),
+                })
+            })
+            .collect()
+    }
+}
+
 struct Tracked {
+    settle_legs: Vec<SettleLeg>,
     attempt: TrackedAttempt,
     work: Work,
     wallet: WalletId,
@@ -215,6 +269,8 @@ pub struct Engine<S: Syncer> {
     audit: VecDeque<AuditEntry>,
     recent_attempts: VecDeque<AttemptView>,
     drift_seen: BTreeMap<WalletId, u32>,
+    /// Slot each live wallet's holdings were read from chain at, when known.
+    holdings_slot: BTreeMap<WalletId, Slot>,
     last_reconcile: BTreeMap<WalletId, Slot>,
     transport_errors: VecDeque<Slot>,
     journal_ok: bool,
@@ -231,12 +287,40 @@ pub struct Engine<S: Syncer> {
     intent_owner: BTreeMap<IntentId, String>,
     /// Intent outcomes for the paper evaluator; bounded, drained by replay.
     outcomes: VecDeque<tool_backtest::Outcome>,
+    /// Recent blockhashes from the stream (block meta), so new attempts need
+    /// no RPC round trip for one.
+    blockhash: tool_blockhash::BlockhashService,
 }
 
 /// Outcomes kept for the evaluator when nobody drains them.
 const MAX_OUTCOMES: usize = 10_000;
 /// A safety bound on in-flight intent attribution.
 const MAX_TRACKED_OWNERS: usize = 100_000;
+/// Blocks of validity a stream blockhash must still have to be used.
+const BLOCKHASH_MARGIN_BLOCKS: u64 = 20;
+/// Slots after which a stream blockhash is no longer trusted without newer
+/// block meta (about 13 s).
+const BLOCKHASH_MAX_AGE_SLOTS: u64 = 32;
+
+/// Risk evaluation timed as its own stage (it runs inside the opportunity
+/// engine's batch).
+struct TimedRisk<'a> {
+    inner: &'a mut LimitEngine,
+    metrics: &'a Metrics,
+}
+
+impl RiskEngine for TimedRisk<'_> {
+    fn evaluate(&mut self, request: &RiskRequest) -> tool_risk::RiskDecision {
+        let start = Instant::now();
+        let decision = self.inner.evaluate(request);
+        self.metrics.record(Stage::Risk, elapsed(start));
+        decision
+    }
+
+    fn release(&mut self, id: tool_risk::ReservationId, settled: Settlement) -> bool {
+        self.inner.release(id, settled)
+    }
+}
 
 /// Lower-case hex.
 fn hex(bytes: &[u8]) -> String {
@@ -495,6 +579,7 @@ impl<S: Syncer> Engine<S> {
             audit: VecDeque::new(),
             recent_attempts: VecDeque::new(),
             drift_seen: BTreeMap::new(),
+            holdings_slot: BTreeMap::new(),
             last_reconcile: BTreeMap::new(),
             transport_errors: VecDeque::new(),
             journal_ok: true,
@@ -508,6 +593,7 @@ impl<S: Syncer> Engine<S> {
             config_summary: Vec::new(),
             intent_owner: BTreeMap::new(),
             outcomes: VecDeque::new(),
+            blockhash: tool_blockhash::BlockhashService::new(BLOCKHASH_MARGIN_BLOCKS),
         };
         if !ledger_ok {
             engine.journal_ok = false;
@@ -540,7 +626,10 @@ impl<S: Syncer> Engine<S> {
         cluster: &dyn Cluster,
     ) -> Result<(), RpcError> {
         let address = self.addresses.get(&wallet).copied().unwrap_or_default();
-        let holdings = cluster.holdings(&address)?;
+        let (holdings, read_at) = cluster.holdings_at(&address)?;
+        if let Some(slot) = read_at {
+            self.holdings_slot.insert(wallet, slot);
+        }
         self.live.open_wallet(wallet, holdings);
         Ok(())
     }
@@ -570,6 +659,38 @@ impl<S: Syncer> Engine<S> {
     /// A cluster slot notification.
     pub fn on_slot(&mut self, slot: Slot) {
         self.state.observe_cluster_slot(slot);
+    }
+
+    /// Block meta from the stream: the slot, and a blockhash with its block
+    /// height for new attempts.
+    pub fn on_block_meta(&mut self, slot: Slot, block_height: u64, blockhash: [u8; 32]) {
+        self.on_slot(slot);
+        self.blockhash.observe(slot, block_height, blockhash);
+    }
+
+    /// A blockhash for a new attempt, with its last valid block height and
+    /// the current block height: from the stream-fed service when it holds
+    /// one with enough validity left (no network round trip), else from the
+    /// cluster. The service's block height only advances with block meta, so
+    /// a stream blockhash is also refused once the engine's slot has moved
+    /// more than [`BLOCKHASH_MAX_AGE_SLOTS`] past it (block meta stalled while
+    /// slots did not).
+    fn blockhash_for(&mut self, cluster: &dyn Cluster) -> Result<([u8; 32], u64, u64), RpcError> {
+        let now = self.state.slot();
+        if let Ok(lease) = self.blockhash.lease_for_submission()
+            && now.0.saturating_sub(lease.observed_slot.0) <= BLOCKHASH_MAX_AGE_SLOTS
+        {
+            self.metrics.incr(Counter::BlockhashFromStream);
+            return Ok((
+                lease.blockhash,
+                lease.last_valid_block_height,
+                self.blockhash.current_block_height(),
+            ));
+        }
+        let (hash, last_valid) = cluster.latest_blockhash()?;
+        self.metrics.incr(Counter::BlockhashFromRpc);
+        let height = cluster.block_height().unwrap_or(0);
+        Ok((hash, last_valid, height))
     }
 
     /// A transaction: decoded, fed to intelligence, dispatched to strategies.
@@ -943,8 +1064,12 @@ impl<S: Syncer> Engine<S> {
                 paper: &self.paper,
                 config: &self.config,
             };
+            let mut timed = TimedRisk {
+                inner: &mut self.risk,
+                metrics: &self.metrics,
+            };
             self.opportunity
-                .process(candidates.clone(), &inputs, &mut self.risk)
+                .process(candidates.clone(), &inputs, &mut timed)
         };
         self.metrics.record(Stage::Opportunity, elapsed(start));
         for c in &candidates {
@@ -1312,7 +1437,7 @@ impl<S: Syncer> Engine<S> {
     }
 
     fn simulate(&mut self, wallet: WalletId, work: &Work, slot: Slot, cluster: &dyn Cluster) {
-        let Ok((blockhash, last_valid)) = cluster.latest_blockhash() else {
+        let Ok((blockhash, last_valid, _)) = self.blockhash_for(cluster) else {
             self.transport_errors.push_back(slot);
             return self.abandon(work, "blockhash unavailable");
         };
@@ -1358,7 +1483,10 @@ impl<S: Syncer> Engine<S> {
                 }
             };
         self.metrics.incr(Counter::Simulations);
-        let (ok, detail) = match cluster.simulate(&unsigned) {
+        let simulated_at = Instant::now();
+        let simulation = cluster.simulate(&unsigned);
+        self.metrics.record(Stage::Simulate, elapsed(simulated_at));
+        let (ok, detail) = match simulation {
             Ok(sim) => (
                 sim.failure.is_none(),
                 sim.failure.map_or_else(
@@ -1423,14 +1551,13 @@ impl<S: Syncer> Engine<S> {
         if self.live.holdings(wallet).is_none() {
             return self.abandon(&work, "live wallet book not opened from chain");
         }
-        let (blockhash, last_valid) = match cluster.latest_blockhash() {
+        let (blockhash, last_valid, height) = match self.blockhash_for(cluster) {
             Ok(b) => b,
             Err(e) => {
                 self.transport_errors.push_back(slot);
                 return self.abandon(&work, &format!("blockhash: {e}"));
             }
         };
-        let height = cluster.block_height().unwrap_or(0);
         let start = Instant::now();
         let built = match self.build(wallet, &work, blockhash) {
             Ok(b) => b,
@@ -1563,6 +1690,7 @@ impl<S: Syncer> Engine<S> {
         self.tracked.insert(
             (id, work.attempt),
             Tracked {
+                settle_legs: SettleLeg::of(&work),
                 attempt,
                 work,
                 wallet,
@@ -1784,6 +1912,7 @@ impl<S: Syncer> Engine<S> {
         self.tracked.insert(
             (head, work.attempt),
             Tracked {
+                settle_legs: SettleLeg::of(&work),
                 attempt,
                 work,
                 wallet,
@@ -1879,18 +2008,24 @@ impl<S: Syncer> Engine<S> {
                 }
             }
             let t = self.tracked.get(&key).expect("present");
-            let address = self.addresses.get(&t.wallet).copied().unwrap_or_default();
-            let wallet = t.wallet;
-            let legs: Vec<(Pubkey, Side, IntentId)> = t
-                .work
-                .legs
+            let attempt_wallet = t.wallet;
+            let settle_legs = t.settle_legs.clone();
+            let legs: Vec<(Pubkey, Side, IntentId)> = settle_legs
                 .iter()
-                .map(|l| (l.intent.base_mint, l.intent.side, l.intent.intent_id))
+                .map(|l| (l.mint, l.side, l.intent))
                 .collect();
             // A bundle carries one leg per transaction; a single transaction
             // may carry several legs.
             let per_member = txs.len() > 1 && txs.len() == legs.len();
             for (i, tx) in txs.iter().enumerate() {
+                // A bundle member is its own leg's transaction, signed and
+                // paid by that leg's wallet (multi-wallet bundles).
+                let wallet = if per_member {
+                    settle_legs[i].wallet
+                } else {
+                    attempt_wallet
+                };
+                let address = self.addresses.get(&wallet).copied().unwrap_or_default();
                 let effects = match wallet_effects(tx, &address, &self.config.tip_accounts) {
                     Ok(e) => e,
                     Err(e) => {
@@ -1938,7 +2073,18 @@ impl<S: Syncer> Engine<S> {
                     }
                 };
                 if fresh {
-                    let (r, d) = self.live.settle(&record);
+                    // Holdings read from chain after this transaction landed
+                    // (a restart between landing and settlement) already hold
+                    // its balance changes: only lots and costs are applied.
+                    let reflected = self
+                        .holdings_slot
+                        .get(&wallet)
+                        .is_some_and(|read_at| effects.slot <= *read_at);
+                    let (r, d) = if reflected {
+                        self.live.settle_positions_only(&record)
+                    } else {
+                        self.live.settle(&record)
+                    };
                     realized += r;
                     delta += d;
                 }
@@ -2278,6 +2424,13 @@ impl<S: Syncer> Engine<S> {
                 Some(((r.intent_id, r.attempt), WalletId(u32::try_from(w).ok()?)))
             })
             .collect();
+        // What settlement needs of each leg, from the plan records: the
+        // reservation-bearing work died with the old process.
+        let plans: BTreeMap<(IntentId, u32), Vec<SettleLeg>> = found
+            .iter()
+            .filter(|r| r.kind == RecordKind::Planned)
+            .filter_map(|r| Some(((r.intent_id, r.attempt), SettleLeg::from_plan(&r.payload)?)))
+            .collect();
         let resumed = recovered.resume.len();
         let abandoned = recovered.abandon.len();
         for (id, attempt) in recovered.abandon {
@@ -2289,10 +2442,10 @@ impl<S: Syncer> Engine<S> {
             );
         }
         for attempt in recovered.resume {
-            // Tracked without legs: the reservation died with the old
-            // process, so the wallet stays busy (no new trades) until the
-            // attempt is terminal, and settlement still runs from chain truth.
-            let Some(wallet) = owners.get(&(attempt.intent_id, attempt.attempt)).copied() else {
+            // The wallet stays busy (no new trades) until the attempt is
+            // terminal, and settlement runs from chain truth.
+            let key = (attempt.intent_id, attempt.attempt);
+            let Some(wallet) = owners.get(&key).copied() else {
                 return Err(format!(
                     "attempt {} has no wallet in its plan",
                     attempt.intent_id.to_hex()
@@ -2306,11 +2459,11 @@ impl<S: Syncer> Engine<S> {
                     attempt.attempt
                 ),
             );
-            self.wallets
-                .started(wallet, (attempt.intent_id, attempt.attempt));
+            self.wallets.started(wallet, key);
             self.tracked.insert(
-                (attempt.intent_id, attempt.attempt),
+                key,
                 Tracked {
+                    settle_legs: plans.get(&key).cloned().unwrap_or_default(),
                     work: Work {
                         legs: Vec::new(),
                         mode: Mode::Live,
@@ -2325,6 +2478,56 @@ impl<S: Syncer> Engine<S> {
                     outcome: None,
                 },
             );
+        }
+        // Landed and journaled terminal, but not in the ledger: the process
+        // died between the terminal record and settlement. Settle them now
+        // (holdings read after the restart already hold their balances).
+        if let Some(ledger) = &self.ledger {
+            let mut unsettled = Vec::new();
+            for (attempt, outcome) in recovered.landed {
+                let key = (attempt.intent_id, attempt.attempt);
+                let Some(wallet) = owners.get(&key).copied() else {
+                    continue;
+                };
+                let legs = plans.get(&key).cloned().unwrap_or_default();
+                let per_member = attempt.members.len() > 1 && attempt.members.len() == legs.len();
+                let missing = attempt.members.iter().enumerate().any(|(i, m)| {
+                    let w = if per_member { legs[i].wallet } else { wallet };
+                    !ledger.contains(&(m.signature, w))
+                });
+                if missing {
+                    unsettled.push((key, wallet, legs, attempt, outcome));
+                }
+            }
+            for (key, wallet, settle_legs, attempt, outcome) in unsettled {
+                self.note(
+                    "warn",
+                    format!(
+                        "attempt {} #{} landed but was not settled before the restart; settling",
+                        key.0.to_hex(),
+                        key.1
+                    ),
+                );
+                self.wallets.started(wallet, key);
+                self.tracked.insert(
+                    key,
+                    Tracked {
+                        settle_legs,
+                        work: Work {
+                            legs: Vec::new(),
+                            mode: Mode::Live,
+                            attempt: attempt.attempt,
+                        },
+                        attempt,
+                        wallet,
+                        submitted_slot: self.state.slot(),
+                        started: Instant::now(),
+                        tip: 0,
+                        awaiting_tx_rounds: 0,
+                        outcome: Some(outcome),
+                    },
+                );
+            }
         }
         Ok((resumed, abandoned))
     }

@@ -39,7 +39,7 @@ use tool_engine::{Cluster, Engine, EngineConfig, EngineParts, StrategySlot};
 use tool_execution::lifecycle::{ChainView, Router, SignedMember};
 use tool_execution::{DefaultV1Submission, RouteId};
 use tool_fees::{Congestion, TieredFeePolicy, Urgency};
-use tool_journal::{FileJournal, FileSyncer, RecordKind};
+use tool_journal::{FileJournal, FileSyncer, RecordKind, Syncer};
 use tool_ledger::{Holdings, LedgerStore};
 use tool_market::state::{MarketState, PoolEntry};
 use tool_metrics::Metrics;
@@ -139,6 +139,10 @@ impl Chain {
         }
         let keys = decoded.static_keys.clone();
         let mut vm = self.vm.borrow_mut();
+        // Each transaction lands in a new slot, after any read made before
+        // it: the ordering a holdings read's context slot relies on.
+        let next = Self::slot(&vm).0 + 1;
+        vm.svm.warp_to_slot(next);
         let pre_balances = keys.iter().map(|k| vm.lamports(k)).collect();
         let pre_token_balances = Self::token_balances(&vm, &keys);
         let (meta, failure) = match vm.svm.send_transaction(to_versioned(bytes)) {
@@ -275,6 +279,10 @@ impl Cluster for Chain {
     }
     fn transaction(&self, s: &Signature) -> Result<Option<ChainTransaction>, RpcError> {
         Ok(self.landed.borrow().get(s).cloned())
+    }
+    fn holdings_at(&self, wallet: &Pubkey) -> Result<(Holdings, Option<Slot>), RpcError> {
+        let slot = Self::slot(&self.vm.borrow());
+        Ok((self.holdings(wallet)?, Some(slot)))
     }
     fn holdings(&self, wallet: &Pubkey) -> Result<Holdings, RpcError> {
         let vm = self.vm.borrow();
@@ -428,6 +436,10 @@ fn seed() -> [u8; 32] {
 }
 
 fn engine(s: Setup<'_>) -> Engine<FileSyncer> {
+    engine_with(s, FileSyncer)
+}
+
+fn engine_with<S: Syncer>(s: Setup<'_>, syncer: S) -> Engine<S> {
     let Setup {
         dir,
         snapshot,
@@ -473,7 +485,7 @@ fn engine(s: Setup<'_>) -> Engine<FileSyncer> {
             max_mode: Mode::Live,
             max_queue: 4,
         }],
-        journal: FileJournal::open(dir.join("journal.bin"), FileSyncer).unwrap(),
+        journal: FileJournal::open(dir.join("journal.bin"), syncer).unwrap(),
         signer: Some(LocalSigner::new(
             vec![SigningKey::from_seed(&seed())],
             RateLimit {
@@ -490,7 +502,7 @@ fn engine(s: Setup<'_>) -> Engine<FileSyncer> {
     })
 }
 
-fn critical(e: &Engine<FileSyncer>) -> Vec<String> {
+fn critical<S: Syncer>(e: &Engine<S>) -> Vec<String> {
     e.status()
         .log
         .iter()
@@ -932,4 +944,173 @@ fn an_injected_balance_discrepancy_halts_the_wallet() {
         chain.advance();
     }
     assert_eq!(chain.executions.get(), 1, "{:?}", e.status().log);
+}
+
+/// Syncs like the production syncer, then panics at the n-th sync: the
+/// process dies with the n-th journal record written but its append never
+/// returned to the engine.
+#[derive(Clone)]
+struct CrashSyncer {
+    remaining: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl CrashSyncer {
+    fn at(n: u32) -> Self {
+        Self {
+            remaining: Arc::new(std::sync::atomic::AtomicU32::new(n)),
+        }
+    }
+}
+
+impl Syncer for CrashSyncer {
+    fn sync(&self, file: &std::fs::File) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+        file.sync_data()?;
+        match self.remaining.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            1 => {
+                self.remaining.store(0, Ordering::SeqCst);
+                panic!("injected crash");
+            }
+            n => {
+                self.remaining.store(n - 1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Run a live buy until the n-th journal sync kills the process, then
+/// restart from the same data directory and let the engine recover.
+fn crash_and_restart(n: u32, name: &str) -> (Chain, PathBuf, Engine<FileSyncer>, Pubkey) {
+    let (dir, snapshot, mint, wallet, chain) = setup(name);
+    let slot = snapshot.context_slot;
+    fn setup_for<'a>(
+        dir: &'a Path,
+        snapshot: &'a Snapshot,
+        mint: Pubkey,
+        wallet: Pubkey,
+    ) -> Setup<'a> {
+        Setup {
+            dir,
+            snapshot,
+            mint,
+            wallet,
+            tip: 0,
+            kill_file: None,
+            exit_slots: 1_000,
+            metrics: Arc::new(Metrics::new()),
+        }
+    }
+    {
+        let mut e = engine_with(setup_for(&dir, &snapshot, mint, wallet), CrashSyncer::at(n));
+        e.open_live_wallet(WalletId(1), &chain).unwrap();
+        e.on_market_event(&launch(slot, mint));
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            e.tick(Slot(slot + 1), Some(&chain));
+            e.tick(Slot(slot + 2), Some(&chain));
+        }));
+        assert!(crashed.is_err(), "the injected crash at sync {n} happened");
+    }
+    let mut e = engine(setup_for(&dir, &snapshot, mint, wallet));
+    let journal = FileJournal::<FileSyncer>::scan(dir.join("journal.bin")).unwrap();
+    e.recover(&journal.records).unwrap();
+    e.open_live_wallet(WalletId(1), &chain).unwrap();
+    for s in 3..9 {
+        e.tick(Slot(slot + s), Some(&chain));
+    }
+    (chain, dir, e, mint)
+}
+
+fn kinds(dir: &Path) -> Vec<RecordKind> {
+    FileJournal::<FileSyncer>::scan(dir.join("journal.bin"))
+        .unwrap()
+        .records
+        .iter()
+        .map(|r| r.kind)
+        .collect()
+}
+
+fn signed_count(dir: &Path) -> usize {
+    kinds(dir)
+        .iter()
+        .filter(|k| **k == RecordKind::Signed)
+        .count()
+}
+
+#[test]
+fn a_crash_after_planning_abandons_the_unsigned_attempt() {
+    let (chain, dir, e, _) = crash_and_restart(1, "crash-planned");
+    assert_eq!(chain.executions.get(), 0, "nothing was ever signed or sent");
+    assert_eq!(signed_count(&dir), 0);
+    assert_eq!(
+        kinds(&dir),
+        vec![RecordKind::Planned, RecordKind::Terminal],
+        "closed as abandoned"
+    );
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+}
+
+#[test]
+fn a_crash_after_signing_resends_the_same_bytes_and_settles_once() {
+    let (chain, dir, e, mint) = crash_and_restart(2, "crash-signed");
+    assert_eq!(chain.executions.get(), 1, "{:?}", e.status().log);
+    assert_eq!(signed_count(&dir), 1, "never signed again");
+    let ledger = LedgerStore::scan(dir.join("ledger.bin")).unwrap();
+    assert_eq!(ledger.records.len(), 1);
+    let wallet = SigningKey::from_seed(&seed()).pubkey();
+    assert_eq!(
+        ledger.records[0].effects.tokens.get(&mint),
+        Some(&chain.token_balance_of(&wallet, &mint))
+    );
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+}
+
+#[test]
+fn a_crash_after_submission_re_tracks_and_settles_once() {
+    let (chain, dir, e, _) = crash_and_restart(3, "crash-submitted");
+    assert_eq!(chain.executions.get(), 1);
+    assert_eq!(signed_count(&dir), 1);
+    assert_eq!(
+        LedgerStore::scan(dir.join("ledger.bin"))
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    assert!(critical(&e).is_empty(), "{:?}", critical(&e));
+}
+
+#[test]
+fn a_crash_between_the_terminal_record_and_settlement_settles_after_restart() {
+    let (chain, dir, e, mint) = crash_and_restart(4, "crash-terminal");
+    assert_eq!(chain.executions.get(), 1);
+    assert_eq!(signed_count(&dir), 1);
+    let ledger = LedgerStore::scan(dir.join("ledger.bin")).unwrap();
+    assert_eq!(
+        ledger.records.len(),
+        1,
+        "the landed trade reached the ledger"
+    );
+    let status = e.status();
+    assert_eq!(status.live_pnl.unpriced.len(), 1, "its position is booked");
+    let wallet = SigningKey::from_seed(&seed()).pubkey();
+    assert_eq!(
+        status.wallets[0].live_sol,
+        Some(i128::from(chain.vm.borrow().lamports(&wallet))),
+        "holdings read after the restart are not charged the trade twice"
+    );
+    assert_eq!(
+        ledger.records[0].effects.tokens.get(&mint),
+        Some(&chain.token_balance_of(&wallet, &mint))
+    );
+    assert!(critical(&e).is_empty(), "no drift: {:?}", critical(&e));
+    assert!(
+        status
+            .log
+            .iter()
+            .any(|l| l.message.contains("was not settled before the restart")),
+        "{:?}",
+        status.log
+    );
 }

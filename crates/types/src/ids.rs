@@ -134,6 +134,21 @@ impl IntentId {
         }
         out
     }
+
+    /// Read back an id written by [`Self::to_hex`] (journal recovery).
+    /// `None` unless the text is exactly 64 hex digits.
+    #[must_use]
+    pub fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 64 {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (i, pair) in text.as_bytes().chunks(2).enumerate() {
+            let s = std::str::from_utf8(pair).ok()?;
+            bytes[i] = u8::from_str_radix(s, 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
 }
 
 impl fmt::Debug for IntentId {
@@ -198,5 +213,13 @@ mod tests {
     #[test]
     fn hex_is_64_chars() {
         assert_eq!(IntentId::derive(&sid(), b"x", 0, 0).to_hex().len(), 64);
+    }
+
+    #[test]
+    fn hex_reads_back_exactly_and_rejects_anything_else() {
+        let id = IntentId::derive(&sid(), b"x", 0, 0);
+        assert_eq!(IntentId::from_hex(&id.to_hex()), Some(id));
+        assert_eq!(IntentId::from_hex(&id.to_hex()[..62]), None);
+        assert_eq!(IntentId::from_hex(&"zz".repeat(32)), None);
     }
 }

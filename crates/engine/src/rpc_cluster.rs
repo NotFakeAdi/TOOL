@@ -11,7 +11,7 @@ use tool_execution::route::{LiveChain, LiveRouter};
 use tool_ledger::Holdings;
 use tool_rpc::solana::{Commitment, Simulation};
 use tool_rpc::{InflightState, JitoClient, RpcError, SignatureStatus, SolanaRpc};
-use tool_types::{Pubkey, Signature};
+use tool_types::{Pubkey, Signature, Slot};
 
 use crate::engine::Cluster;
 
@@ -79,12 +79,19 @@ impl Cluster for RpcCluster {
     }
 
     fn holdings(&self, wallet: &Pubkey) -> Result<Holdings, RpcError> {
-        let sol = self.rpc.balance(wallet, Commitment::Confirmed)?;
+        self.holdings_at(wallet).map(|(h, _)| h)
+    }
+
+    fn holdings_at(&self, wallet: &Pubkey) -> Result<(Holdings, Option<Slot>), RpcError> {
+        let (sol, sol_slot) = self.rpc.balance_at(wallet, Commitment::Confirmed)?;
+        let mut read_at = sol_slot;
         let mut tokens: BTreeMap<Pubkey, i128> = BTreeMap::new();
         for program in [keys::TOKEN_PROGRAM, keys::TOKEN_2022_PROGRAM] {
-            let (_, accounts) =
+            let (slot, accounts) =
                 self.rpc
                     .token_accounts_by_owner(wallet, &program, Commitment::Confirmed)?;
+            // Every read covers at least the earliest context slot.
+            read_at = read_at.min(slot);
             for (_, mint, amount) in accounts {
                 if amount > 0 {
                     *tokens.entry(mint).or_default() += i128::from(amount);
@@ -93,10 +100,13 @@ impl Cluster for RpcCluster {
         }
         // The ledger counts wrapped SOL as a token; a wrapped-SOL account's
         // lamports beyond its amount are rent, included in no balance here.
-        Ok(Holdings {
-            sol: i128::from(sol),
-            tokens,
-        })
+        Ok((
+            Holdings {
+                sol: i128::from(sol),
+                tokens,
+            },
+            Some(read_at),
+        ))
     }
 
     fn chain(&self) -> &dyn ChainView {

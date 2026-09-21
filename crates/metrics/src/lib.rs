@@ -37,12 +37,18 @@ pub enum Stage {
     Submit,
     /// Submission to terminal outcome.
     Confirm,
+    /// Risk checks and reservations.
+    Risk,
+    /// Cluster simulation of a built message.
+    Simulate,
+    /// Submission to the first landed status.
+    Land,
 }
 
 impl Stage {
     /// Every stage, for reporting.
     #[must_use]
-    pub const fn all() -> [Self; 11] {
+    pub const fn all() -> [Self; 14] {
         [
             Self::Decode,
             Self::Normalize,
@@ -55,6 +61,9 @@ impl Stage {
             Self::Journal,
             Self::Submit,
             Self::Confirm,
+            Self::Risk,
+            Self::Simulate,
+            Self::Land,
         ]
     }
 
@@ -73,6 +82,9 @@ impl Stage {
             Self::Journal => "journal",
             Self::Submit => "submit",
             Self::Confirm => "confirm",
+            Self::Risk => "risk",
+            Self::Simulate => "simulate",
+            Self::Land => "land",
         }
     }
 }
@@ -121,12 +133,20 @@ pub enum Counter {
     RoleViolations,
     /// Fees and tips paid, lamports.
     SpendLamports,
+    /// A new attempt took its blockhash from the stream-fed service.
+    BlockhashFromStream,
+    /// A new attempt had to ask the cluster for a blockhash.
+    BlockhashFromRpc,
+    /// Tips paid, lamports.
+    TipLamports,
+    /// Operator flatten requests.
+    Flattens,
 }
 
 impl Counter {
     /// Every counter, for reporting.
     #[must_use]
-    pub const fn all() -> [Self; 19] {
+    pub const fn all() -> [Self; 23] {
         [
             Self::MarketShed,
             Self::OwnWalletDropped,
@@ -147,6 +167,10 @@ impl Counter {
             Self::DriftHalts,
             Self::RoleViolations,
             Self::SpendLamports,
+            Self::BlockhashFromStream,
+            Self::BlockhashFromRpc,
+            Self::TipLamports,
+            Self::Flattens,
         ]
     }
 
@@ -173,6 +197,10 @@ impl Counter {
             Self::DriftHalts => "drift_halts",
             Self::RoleViolations => "role_violations",
             Self::SpendLamports => "spend_lamports",
+            Self::BlockhashFromStream => "blockhash_from_stream",
+            Self::BlockhashFromRpc => "blockhash_from_rpc",
+            Self::TipLamports => "tip_lamports",
+            Self::Flattens => "flatten_requests",
         }
     }
 }

@@ -72,6 +72,13 @@ impl Book {
         record.apply(&mut self.positions)
     }
 
+    /// Apply a settlement's lots and cost lines only: its balance changes are
+    /// already in holdings read from chain after it landed.
+    pub fn settle_positions_only(&mut self, record: &SettlementRecord) -> (i128, i8) {
+        self.fills += 1;
+        record.apply(&mut self.positions)
+    }
+
     /// Restore lots, costs and realized PnL replayed from the durable ledger.
     /// Holdings are not restored: they come from chain truth at startup.
     pub fn restore_positions(&mut self, positions: PositionBook, fills: u64) {

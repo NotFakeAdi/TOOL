@@ -731,3 +731,69 @@ fn paper_charges_the_tip_and_journals_the_legs_live_bundles_apart_from_the_tip()
         );
     }
 }
+
+#[test]
+fn a_stream_blockhash_serves_new_attempts_without_an_rpc_round_trip() {
+    let key = SigningKey::from_seed(&[42; 32]);
+    let wallet = key.pubkey();
+    let cluster = Scripted {
+        height: Cell::new(1_000),
+        sent: RefCell::new(Vec::new()),
+        routes: RefCell::new(Vec::new()),
+    };
+    let dir = temp("stream-blockhash");
+
+    let (mut e, slot) = engine(&dir, Mode::Live, true, Some(signer()), wallet);
+    LiveGate::new(true, ClusterId::Devnet, dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    e.open_live_wallet(WalletId(1), &cluster).unwrap();
+    // Block meta from the stream: a blockhash at block height 1 000.
+    e.on_block_meta(Slot(slot), 1_000, [9; 32]);
+    e.on_market_event(&launch(slot));
+    e.tick(Slot(slot + 1), Some(&cluster));
+    {
+        let sent = cluster.sent.borrow();
+        assert_eq!(sent.len(), 1, "{:?}", e.status().log);
+        let tx = tool_chain_tx::wire::decode(&sent[0]).unwrap();
+        assert_eq!(
+            tx.recent_blockhash, [9; 32],
+            "the stream's blockhash, not the cluster's"
+        );
+    }
+
+    // Block meta stopped while slots kept coming: the stream blockhash is
+    // too old to trust, so the cluster is asked instead.
+    let dir = temp("stream-blockhash-stale");
+    let (mut e, slot) = engine(&dir, Mode::Live, true, Some(signer()), wallet);
+    LiveGate::new(true, ClusterId::Devnet, dir.join("arm"))
+        .arm(now(), 600)
+        .unwrap();
+    e.open_live_wallet(WalletId(1), &cluster).unwrap();
+    e.on_block_meta(Slot(slot), 1_000, [9; 32]);
+    e.on_slot(Slot(slot + 40));
+    // Ingest keeps up (an unrelated account update), so only block meta lags.
+    e.on_account(AccountRecord {
+        pubkey: Pubkey::new([5; 32]),
+        owner: Pubkey::new([6; 32]),
+        lamports: 1,
+        data: vec![].into(),
+        slot: Slot(slot + 40),
+        write_version: 1,
+        executable: false,
+    });
+    e.on_market_event(&launch(slot + 40));
+    e.tick(Slot(slot + 41), Some(&cluster));
+    let sent = cluster.sent.borrow();
+    assert_eq!(sent.len(), 2, "{:?}", e.status().log);
+    let tx = tool_chain_tx::wire::decode(sent.last().unwrap()).unwrap();
+    assert_ne!(
+        tx.recent_blockhash, [9; 32],
+        "a stale stream blockhash is not used"
+    );
+    assert_eq!(
+        tx.recent_blockhash[..8],
+        1_000u64.to_le_bytes(),
+        "the cluster's blockhash"
+    );
+}

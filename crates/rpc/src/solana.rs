@@ -328,12 +328,28 @@ impl SolanaRpc {
     /// # Errors
     /// [`RpcError`].
     pub fn balance(&self, key: &Pubkey, commitment: Commitment) -> Result<u64, RpcError> {
+        self.balance_at(key, commitment)
+            .map(|(lamports, _)| lamports)
+    }
+
+    /// `getBalance` with the context slot the balance reflects.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    pub fn balance_at(
+        &self,
+        key: &Pubkey,
+        commitment: Commitment,
+    ) -> Result<(u64, Slot), RpcError> {
         const M: &str = "getBalance";
         let r = self.call(
             M,
             json!([tool_chain_tx::pubkey_to_base58(key), { "commitment": commitment.as_str() }]),
         )?;
-        u64_of(M, &r["value"], "value")
+        Ok((
+            u64_of(M, &r["value"], "value")?,
+            Slot(u64_of(M, &r["context"]["slot"], "context.slot")?),
+        ))
     }
 
     /// `getMinimumBalanceForRentExemption`.

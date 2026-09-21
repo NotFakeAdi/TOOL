@@ -10,8 +10,9 @@
 use base64::Engine as _;
 use serde_json::{Value, json};
 use thiserror::Error;
+use tool_chain_tx::TransactionFailure;
 use tool_journal::{JournalRecord, RecordKind};
-use tool_types::{IntentId, Signature};
+use tool_types::{IntentId, Signature, Slot};
 
 use crate::RouteId;
 use crate::lifecycle::{Outcome, SignedMember, TrackedAttempt};
@@ -137,6 +138,10 @@ pub struct Recovered {
     pub resume: Vec<TrackedAttempt>,
     /// Planned, unsigned, non-terminal attempts to close as abandoned.
     pub abandon: Vec<(IntentId, u32)>,
+    /// Terminal attempts that landed, with their signed members: the caller
+    /// settles any whose settlement the ledger does not hold (a crash between
+    /// the terminal record and settlement).
+    pub landed: Vec<(TrackedAttempt, Outcome)>,
 }
 
 fn err(r: &JournalRecord, reason: &'static str) -> PayloadError {
@@ -161,6 +166,7 @@ pub fn recover(records: &[JournalRecord]) -> Result<Recovered, PayloadError> {
         sends: u32,
         send_errors: u32,
         terminal: bool,
+        outcome: Option<Outcome>,
     }
     let mut attempts: Vec<((IntentId, u32), Partial)> = Vec::new();
     for r in records {
@@ -186,6 +192,7 @@ pub fn recover(records: &[JournalRecord]) -> Result<Recovered, PayloadError> {
                         sends: 0,
                         send_errors: 0,
                         terminal: false,
+                        outcome: None,
                     },
                 ));
             }
@@ -228,7 +235,30 @@ pub fn recover(records: &[JournalRecord]) -> Result<Recovered, PayloadError> {
                             p.bundle_id = Some(id.to_owned());
                         }
                     }
-                    RecordKind::Terminal => p.terminal = true,
+                    RecordKind::Terminal => {
+                        p.terminal = true;
+                        p.outcome = match doc["outcome"].as_str() {
+                            Some("landed_ok") => doc["slot"]
+                                .as_u64()
+                                .map(|s| Outcome::LandedOk { slot: Slot(s) }),
+                            Some("landed_failed") => {
+                                doc["slot"].as_u64().map(|s| Outcome::LandedFailed {
+                                    slot: Slot(s),
+                                    member: doc["member"]
+                                        .as_u64()
+                                        .and_then(|m| usize::try_from(m).ok())
+                                        .unwrap_or(0),
+                                    failure: TransactionFailure::Transaction(
+                                        doc["failure"]
+                                            .as_str()
+                                            .unwrap_or("recorded failure")
+                                            .to_owned(),
+                                    ),
+                                })
+                            }
+                            _ => None,
+                        };
+                    }
                     RecordKind::Planned => unreachable!("handled above"),
                 }
             }
@@ -237,6 +267,21 @@ pub fn recover(records: &[JournalRecord]) -> Result<Recovered, PayloadError> {
     let mut out = Recovered::default();
     for ((intent_id, attempt), p) in attempts {
         if p.terminal {
+            if let (Some(outcome), Some(members)) = (p.outcome, p.members) {
+                out.landed.push((
+                    TrackedAttempt {
+                        intent_id,
+                        attempt,
+                        members,
+                        last_valid_block_height: p.last_valid,
+                        route: p.route,
+                        bundle_id: p.bundle_id,
+                        sends: p.sends,
+                        send_errors: p.send_errors,
+                    },
+                    outcome,
+                ));
+            }
             continue;
         }
         match p.members {

@@ -60,3 +60,18 @@ tests. At takeover (`817bf46`): 490 / 0 / 5.
   2026-09-21.
 - Cargo runs in WSL from `/mnt/e/dev/TOOL` (`docs/18-environment.md` §1):
   script file + `MSYS_NO_PATHCONV=1`, `CARGO_TARGET_DIR=~/.cargo-target/TOOL`.
+
+## Final implementation run (2026-09-22) — checkpoint
+
+| # | Item | State |
+|---|---|---|
+| F1 | Restart hardening: no holdings double-apply after crash-before-settlement; crash-point suite (after plan/sign/submit/land/settle) | done |
+| F2 | Blockhash manager in the hot path (stream-fed `BlockhashService`, RPC fallback) | done |
+| F3 | Multi-wallet atomic bundles in the engine (co-wallet reservation, per-leg signer/settlement) | todo |
+| F4 | Token facts (token program, top-holder/creator share, age) + sniper filters (+ max position, Token-2022 policy, multi-wallet entry) | todo |
+| F5 | Operator flatten command through the normal pipeline | todo |
+| F6 | Observability: simulate/risk/landing histograms, wallet health, storage gauge | todo |
+| F7 | Local validator: engine live path over real RPC (agave test validator) | todo |
+| F8 | Storage-exhaustion and wallet-contention engine tests | todo |
+| F9 | Wallet intel: market cap at entry | todo |
+| F10 | Dashboard coverage audit (copy trading, sniper controls, flatten) | todo |
