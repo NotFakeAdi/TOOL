@@ -10,6 +10,7 @@
 //! touched only to fetch a blockhash, simulate, submit and confirm.
 
 pub mod assemble;
+pub mod backfill;
 pub mod backtest;
 pub mod book;
 pub mod builder;

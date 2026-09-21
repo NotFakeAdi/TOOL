@@ -599,6 +599,35 @@ impl<S: Syncer> Engine<S> {
         }
     }
 
+    /// A historical transaction from the backfill: pools, token facts and the
+    /// wallet graph learn from it; strategies never see it, so history can
+    /// never trigger a trade.
+    pub fn on_backfill_transaction(&mut self, tx: &ChainTransaction) {
+        let _events = self.state.apply_transaction(
+            tx,
+            tool_market::state::provenance(
+                tool_types::SourceId::Replay,
+                Certainty::Finalized,
+                tx.slot,
+                0,
+            ),
+        );
+    }
+
+    /// Rebuild intelligence from stored backfill history.
+    pub fn replay_backfill(&mut self, stored: &[Arc<ChainTransaction>]) {
+        for tx in stored {
+            self.on_backfill_transaction(tx);
+        }
+        self.note(
+            "info",
+            format!(
+                "backfill: rebuilt intelligence from {} transactions",
+                stored.len()
+            ),
+        );
+    }
+
     /// Set the configuration summary shown to operators (no secrets).
     pub fn set_config_summary(&mut self, summary: Vec<(String, String)>) {
         self.config_summary = summary;

@@ -8,6 +8,8 @@
 //! engine disarm --config <file>
 //! engine keys new  --keystore <file> --label <label> [--fee-payer]
 //! engine keys list --keystore <file>
+//! engine backfill --config <file> --address <base58>... [--max <n>] [--rps <n>]
+//! engine backtest --config <file> --recording <file> [--latency <slots>]
 //! ```
 //!
 //! Key commands print public keys only. The passphrase comes from the
@@ -44,8 +46,123 @@ fn now() -> u64 {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: engine <check|run|arm|disarm|keys> ... (see the crate documentation)");
+    eprintln!(
+        "usage: engine <check|run|arm|disarm|keys|backfill|backtest> ... (see the crate documentation)"
+    );
     ExitCode::from(2)
+}
+
+/// Every value given for a repeatable option.
+fn args_of(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .collect()
+}
+
+/// `engine backfill --config c.toml --address <base58>... [--max N] [--rps R]`:
+/// fetch recent history of the addresses into `<data_dir>/backfill`, rate
+/// limited and resumable. The engine rebuilds intelligence from it at start.
+fn backfill(config: &tool_config::Config, args: &[String]) -> ExitCode {
+    use tool_engine::backfill::{self, BackfillLimits, BackfillStore, RateLimiter, SystemPacer};
+    let addresses: Result<Vec<_>, _> = args_of(args, "--address")
+        .iter()
+        .map(|a| tool_chain_tx::pubkey_from_base58(a))
+        .collect();
+    let addresses = match addresses {
+        Ok(a) if !a.is_empty() => a,
+        Ok(_) => return usage(),
+        Err(e) => return fail(e),
+    };
+    let max = arg(args, "--max")
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(1_000);
+    let rps = arg(args, "--rps").and_then(|m| m.parse().ok()).unwrap_or(5);
+    let rpc = tool_rpc::SolanaRpc::new(
+        Arc::new(tool_rpc::HttpTransport::new(
+            std::time::Duration::from_secs(20),
+        )),
+        &config.cluster.rpc_url,
+    );
+    match rpc.genesis_hash() {
+        Ok(g) if g == config.cluster.expected_genesis => {}
+        Ok(g) => return fail(format!("wrong cluster: genesis {g}")),
+        Err(e) => return fail(e),
+    }
+    let dir = PathBuf::from(&config.engine.data_dir).join("backfill");
+    let (mut store, _) = match BackfillStore::open(&dir) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let result = backfill::run(
+        &rpc,
+        &mut store,
+        &addresses,
+        BackfillLimits {
+            page: 100,
+            max_per_address: max,
+        },
+        &mut RateLimiter::new(rps, 1),
+        &SystemPacer::default(),
+        &mut |_| {},
+    );
+    match result {
+        Ok(stats) => {
+            println!(
+                "backfill: {} pages, {} fetched, {} already stored, {} missing; {} stored in {}",
+                stats.pages,
+                stats.fetched,
+                stats.skipped,
+                stats.missing,
+                store.len(),
+                dir.display()
+            );
+            ExitCode::SUCCESS
+        }
+        // Progress up to the failure is stored; running again resumes.
+        Err(e) => fail(format!("{e} (progress kept; run again to resume)")),
+    }
+}
+
+/// `engine backtest --config c.toml --recording session.jsonl [--latency N]`:
+/// replay a recording through the engine's paper path with every strategy in
+/// paper mode, in a scratch data directory, and print the go/no-go report.
+fn backtest(config: &tool_config::Config, args: &[String]) -> ExitCode {
+    use tool_engine::backtest::{ReplayConfig, replay};
+    let Some(path) = arg(args, "--recording") else {
+        return usage();
+    };
+    let latency = arg(args, "--latency")
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(2);
+    let mut paper = config.clone();
+    paper.allow_live_trading = false;
+    for s in &mut paper.strategies {
+        if s.mode != tool_config::Mode::Off {
+            s.mode = tool_config::Mode::Paper;
+        }
+    }
+    let scratch = std::env::temp_dir().join(format!("tool-backtest-{}", std::process::id()));
+    paper.engine.data_dir = scratch.display().to_string();
+    let recording = match Recording::load(&path) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let mut started = match run::start(&paper, true) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let report = replay(
+        &mut started.engine,
+        recording.events,
+        ReplayConfig {
+            latency_slots: latency,
+            ..ReplayConfig::default()
+        },
+    );
+    println!("{}", report.render());
+    let _ = std::fs::remove_dir_all(&scratch);
+    ExitCode::SUCCESS
 }
 
 fn fail(e: impl std::fmt::Display) -> ExitCode {
@@ -140,6 +257,8 @@ fn main() -> ExitCode {
         Err(e) => return fail(e),
     };
     match command.as_str() {
+        "backfill" => backfill(&config, &args),
+        "backtest" => backtest(&config, &args),
         "check" => match tool_engine::assemble::plan(&config) {
             Ok(plan) => {
                 println!(

@@ -397,11 +397,27 @@ impl SolanaRpc {
         limit: usize,
         commitment: Commitment,
     ) -> Result<Vec<(Signature, Slot, bool)>, RpcError> {
+        self.signatures_for_address_before(address, None, limit, commitment)
+    }
+
+    /// One page of an address's history, newest first, strictly older than
+    /// `before` when given: `(signature, slot, succeeded)`.
+    ///
+    /// # Errors
+    /// [`RpcError`].
+    pub fn signatures_for_address_before(
+        &self,
+        address: &Pubkey,
+        before: Option<&Signature>,
+        limit: usize,
+        commitment: Commitment,
+    ) -> Result<Vec<(Signature, Slot, bool)>, RpcError> {
         const M: &str = "getSignaturesForAddress";
-        let r = self.call(
-            M,
-            json!([tool_chain_tx::pubkey_to_base58(address), { "limit": limit.min(1_000), "commitment": commitment.as_str() }]),
-        )?;
+        let mut params = json!({ "limit": limit.min(1_000), "commitment": commitment.as_str() });
+        if let Some(before) = before {
+            params["before"] = json!(tool_chain_tx::signature_to_base58(before));
+        }
+        let r = self.call(M, json!([tool_chain_tx::pubkey_to_base58(address), params]))?;
         r.as_array()
             .ok_or_else(|| RpcError::malformed(M, "result is not an array"))?
             .iter()

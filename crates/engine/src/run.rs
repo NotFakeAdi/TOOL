@@ -260,6 +260,13 @@ pub fn start(config: &Config, offline: bool) -> Result<Started, RunError> {
         Some(r) => engine.recover(&r.records).map_err(RunError::Journal)?,
         None => (0, 0),
     };
+    // Backfilled history rebuilds intelligence (never strategies) first.
+    let history = data_dir.join("backfill");
+    if history.join("history.jsonl").exists() {
+        let (_, stored) = crate::backfill::BackfillStore::open(&history)
+            .map_err(|e| RunError::Config(e.to_string()))?;
+        engine.replay_backfill(&stored);
+    }
     if let Some(c) = &cluster {
         for spec in &specs {
             engine

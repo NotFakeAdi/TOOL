@@ -1,8 +1,13 @@
 //! Wallet intelligence and the wallet graph.
 //!
 //! Per wallet, from observed trades only: trade count, closed round trips,
-//! wins, realized PnL on SOL-quoted trades (average cost), entry market cap,
-//! mean hold, preferred protocols, last activity and a behaviour class.
+//! wins, realized PnL on SOL-quoted trades, entry market cap, mean hold,
+//! preferred protocols, last activity and a behaviour class.
+//!
+//! Realized PnL is computed by the **same ledger crate** that settles our own
+//! trades (FIFO lots in `tool_ledger::PositionBook`), so a leader's record
+//! and ours are measured identically. Units sold that were bought before
+//! observation have no cost basis and realize nothing.
 //!
 //! The graph keeps two kinds of edge apart:
 //! - **observed**: a funding transfer decoded from a transaction, or two
@@ -10,10 +15,21 @@
 //! - **inferred**: clusters, derived from observed edges by explicit rules
 //!   (a funding edge, or repeated same-slot co-trading). A cluster carries
 //!   the evidence that formed it.
+//!
+//! [`score`] ranks wallets deterministically from these facts alone and
+//! renders every component in plain English.
+
+pub mod score;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tool_types::{ProtocolId, Pubkey, Side, Slot, WalletClass, WalletFacts};
+use tool_ledger::PositionBook;
+use tool_types::{ProtocolId, Pubkey, Side, Slot, WalletClass, WalletFacts, WalletId};
+
+pub use score::{Component, ScoreWeights, WalletScore, leaders, score};
+
+/// Every observed wallet's lots live in its own book under this id.
+const BOOK_WALLET: WalletId = WalletId(0);
 
 /// Identifies a cluster of wallets believed to be one actor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -100,13 +116,6 @@ pub struct GraphConfig {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Position {
-    units: u128,
-    cost: u128,
-    first_slot: Option<Slot>,
-}
-
-#[derive(Clone, Debug, Default)]
 struct Wallet {
     trades: u32,
     closed: u32,
@@ -115,7 +124,7 @@ struct Wallet {
     closed_cost: u128,
     hold_sum: u128,
     last: Option<Slot>,
-    positions: BTreeMap<Pubkey, Position>,
+    book: PositionBook,
     protocols: BTreeMap<ProtocolId, u32>,
     buys: u32,
     snipes: u32,
@@ -191,38 +200,40 @@ impl WalletGraph {
                 w.entry_caps.push(cap);
             }
             w.last_buy.insert(t.pool, t.slot);
-            let p = w.positions.entry(t.mint).or_default();
-            p.units += u128::from(t.base);
-            p.cost += u128::from(t.lamports);
-            p.first_slot.get_or_insert(t.slot);
+            w.book.apply_trade(
+                BOOK_WALLET,
+                t.mint,
+                Side::Buy,
+                i128::from(t.base),
+                -i128::from(t.lamports),
+                t.slot,
+            );
         } else {
             if w.last_buy.get(&t.pool) == Some(&t.slot) {
                 w.same_slot_round_trips += 1;
             }
             // Sells of units bought before observation have no cost basis:
-            // not a closed round trip, not PnL.
-            if let Some(p) = w.positions.get_mut(&t.mint)
-                && p.units > 0
-            {
-                let units = u128::from(t.base).min(p.units);
-                let cost = p.cost * units / p.units;
-                let proceeds = u128::from(t.lamports) * units / u128::from(t.base.max(1));
-                let pnl = i128::try_from(proceeds).unwrap_or(i128::MAX)
-                    - i128::try_from(cost).unwrap_or(i128::MAX);
+            // not a closed round trip, not PnL (the ledger's own rule).
+            if let Some((_, cost_before, oldest)) = w.book.position(BOOK_WALLET, &t.mint) {
+                let (pnl, _) = w.book.apply_trade(
+                    BOOK_WALLET,
+                    t.mint,
+                    Side::Sell,
+                    -i128::from(t.base),
+                    i128::from(t.lamports),
+                    t.slot,
+                );
+                let cost_after = w
+                    .book
+                    .position(BOOK_WALLET, &t.mint)
+                    .map_or(0, |(_, cost, _)| cost);
                 w.closed += 1;
                 if pnl > 0 {
                     w.wins += 1;
                 }
                 w.realized += pnl;
-                w.closed_cost += cost;
-                if let Some(first) = p.first_slot {
-                    w.hold_sum += u128::from(t.slot.0.saturating_sub(first.0));
-                }
-                p.units -= units;
-                p.cost -= cost;
-                if p.units == 0 {
-                    w.positions.remove(&t.mint);
-                }
+                w.closed_cost += cost_before - cost_after;
+                w.hold_sum += u128::from(t.slot.0.saturating_sub(oldest.0));
             }
         }
         self.mints_of.entry(t.wallet).or_default().insert(t.mint);
@@ -465,6 +476,56 @@ mod tests {
         assert_eq!(f.class, WalletClass::Scalper);
         let r = g.report(&w).unwrap();
         assert_eq!((r.win_rate_bps, r.roi_bps), (Some(5_000), Some(2_000)));
+    }
+
+    #[test]
+    fn a_leaders_pnl_and_ours_come_from_the_same_ledger_rule() {
+        use tool_ledger::{SettlementRecord, WalletEffects};
+
+        // One fixture, two paths: the wallet graph (a leader's record) and
+        // our own settlement (SettlementRecord → ledger). Multiple lots,
+        // partial sales, and a sale of units bought before observation.
+        let trades = [
+            (Side::Sell, 30u64, 900u64), // untracked units: no basis
+            (Side::Buy, 100, 1_000),
+            (Side::Buy, 50, 1_000),
+            (Side::Sell, 120, 2_400),
+            (Side::Buy, 10, 300),
+            (Side::Sell, 90, 1_000), // more than held: 40 tracked of 90
+        ];
+        let mut g = WalletGraph::new(cfg());
+        let mut records = Vec::new();
+        for (i, (side, base, lamports)) in trades.iter().enumerate() {
+            let slot = 10 * (i as u64 + 1);
+            g.trade(&t(1, 9, *side, *base, *lamports, slot));
+            let (units, sol) = match side {
+                Side::Buy => (i128::from(*base), -i128::from(*lamports)),
+                Side::Sell => (-i128::from(*base), i128::from(*lamports)),
+            };
+            records.push(SettlementRecord {
+                wallet: WalletId(1),
+                legs: vec![(Pubkey::new([9; 32]), *side)],
+                effects: WalletEffects {
+                    signature: tool_types::Signature::new([u8::try_from(i).unwrap(); 64]),
+                    slot: Slot(slot),
+                    failed: false,
+                    sol_delta: sol,
+                    fee: 0,
+                    tips: 0,
+                    rent_deposits: 0,
+                    rent_reclaimed: 0,
+                    trade_sol: sol,
+                    tokens: BTreeMap::from([(Pubkey::new([9; 32]), units)]),
+                },
+            });
+        }
+        let ours = tool_ledger::store::replay(&records).report(&BTreeMap::new());
+        let theirs = g.facts(&Pubkey::new([1; 32])).unwrap();
+        assert_eq!(theirs.realized_pnl_lamports, Some(ours.realized));
+        // FIFO by hand: lots 100@10 and 50@20. Sell 120 for 2_400:
+        // cost 1_000 + 20×20 = 1_400 → +1_000. Buy 10@30. Sell 90 with 40
+        // tracked (30@20 + 10@30 = 900 cost) for 40/90 × 1_000 = 444 → −456.
+        assert_eq!(ours.realized, 1_000 - 456);
     }
 
     #[test]

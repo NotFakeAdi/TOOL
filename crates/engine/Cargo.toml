@@ -50,4 +50,5 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "signal"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 base64.workspace = true
+tool-adapters.workspace = true
 tool-chain-state.workspace = true

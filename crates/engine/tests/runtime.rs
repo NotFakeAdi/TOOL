@@ -270,3 +270,31 @@ async fn a_recorded_session_replays_through_the_process_loop_with_bus_control() 
     let metrics = started.metrics.render_prometheus();
     assert!(metrics.contains("tool_events_total{kind=\"paper_fills\"}"));
 }
+
+#[test]
+fn the_backtest_command_replays_a_recording_and_prints_the_report() {
+    let dir = std::env::temp_dir().join(format!("tool-cli-backtest-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (rec, _) = recording(&dir);
+    let config_path = dir.join("engine.toml");
+    fs::write(&config_path, config(&dir, &rec)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_engine"))
+        .args(["backtest", "--config"])
+        .arg(&config_path)
+        .arg("--recording")
+        .arg(&rec)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Backtest: slots"), "{stdout}");
+    assert!(stdout.contains("fidelity DecisionsAndCosts"), "{stdout}");
+    assert!(stdout.contains("Caveats:"), "{stdout}");
+    // The live data directory is never touched by a backtest.
+    assert!(!dir.join("data").join("journal.bin").exists());
+}

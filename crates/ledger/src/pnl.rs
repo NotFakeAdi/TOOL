@@ -175,7 +175,9 @@ impl PositionBook {
     /// buys) against `lamports` of trade value (negative when paying).
     /// Returns realized PnL and the change in open positions (+1 opened,
     /// −1 closed, 0 otherwise). A sale larger than the tracked position (units
-    /// acquired outside this book) realizes only against what is tracked.
+    /// acquired outside this book, with no known cost) realizes only the
+    /// tracked share, at its share of the proceeds; a sale of nothing tracked
+    /// realizes nothing, rather than booking the whole proceeds as profit.
     pub fn apply_trade(
         &mut self,
         wallet: WalletId,
@@ -198,10 +200,21 @@ impl PositionBook {
                 (0, i8::from(!had))
             }
             Side::Sell if units < 0 => {
-                let sold = units.unsigned_abs().min(self.held(wallet, &mint));
-                let realized = self
-                    .sell(wallet, mint, sold, lamports.max(0).unsigned_abs())
-                    .unwrap_or(0);
+                let held = self.held(wallet, &mint);
+                if held == 0 {
+                    return (0, 0);
+                }
+                let requested = units.unsigned_abs();
+                let sold = requested.min(held);
+                let proceeds = lamports.max(0).unsigned_abs();
+                // Proceeds of the tracked share, rounded down: untracked
+                // units never lend their proceeds to tracked PnL.
+                let proceeds = if sold == requested {
+                    proceeds
+                } else {
+                    proceeds * sold / requested
+                };
+                let realized = self.sell(wallet, mint, sold, proceeds).unwrap_or(0);
                 let closed = self.held(wallet, &mint) == 0;
                 (realized, -i8::from(closed))
             }
@@ -349,6 +362,25 @@ mod tests {
             }]
         );
         assert_eq!(r.net_realized, -6_000);
+    }
+
+    #[test]
+    fn untracked_units_lend_no_proceeds_to_realized_pnl() {
+        let mut book = PositionBook::default();
+        // Nothing tracked: a sale books nothing, not its proceeds as profit.
+        assert_eq!(
+            book.apply_trade(W, M, Side::Sell, -100, 5_000, Slot(1)),
+            (0, 0)
+        );
+        assert_eq!(book.report(&BTreeMap::new()).realized, 0);
+        // 40 tracked at cost 400; 100 sold for 1_000: only 40/100 of the
+        // proceeds belong to the tracked units.
+        book.apply_trade(W, M, Side::Buy, 40, -400, Slot(2));
+        assert_eq!(
+            book.apply_trade(W, M, Side::Sell, -100, 1_000, Slot(3)),
+            (400 - 400, -1)
+        );
+        assert_eq!(book.open_positions(), 0);
     }
 
     proptest! {

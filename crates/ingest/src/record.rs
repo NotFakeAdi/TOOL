@@ -310,6 +310,46 @@ impl Recorder {
         })
     }
 
+    /// Open a recording for appending, creating it if needed. A torn final
+    /// line (a process that died mid-write) is cut off first, so the next
+    /// event starts on its own line instead of fusing with the fragment into
+    /// one malformed line that would fail every later load.
+    ///
+    /// # Errors
+    /// [`RecordError::Io`] if the file cannot be opened, read or truncated.
+    pub fn append(path: impl AsRef<Path>) -> Result<Self, RecordError> {
+        let path = path.as_ref();
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        let len = file.metadata()?.len();
+        if len > 0 {
+            let bytes = std::fs::read(path)?;
+            let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1) as u64;
+            if keep < len {
+                file.set_len(keep)?;
+                file.sync_data()?;
+            }
+        }
+        Ok(Self {
+            writer: BufWriter::new(file),
+            written: 0,
+            skipped: 0,
+        })
+    }
+
+    /// Flush buffered events and make them durable, keeping the recorder open.
+    ///
+    /// # Errors
+    /// [`RecordError::Io`] if flushing or syncing fails.
+    pub fn sync(&mut self) -> Result<(), RecordError> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_data()?;
+        Ok(())
+    }
+
     /// Append one event.
     ///
     /// Events that a source cannot produce (decoded market events) are skipped
