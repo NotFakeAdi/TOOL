@@ -475,6 +475,25 @@ impl Strategy for CopyTrader {
             })
             .collect();
         out.push(("leaders".to_owned(), self.leaders.len().to_string()));
+        for (leader, l) in &self.leaders {
+            let b = leader.as_bytes();
+            out.push((
+                format!(
+                    "leader.{:02x}{:02x}{:02x}{:02x}.config",
+                    b[0], b[1], b[2], b[3]
+                ),
+                format!(
+                    "{leader:?} {} max_trade {} daily_cap {} mirror_sells {}",
+                    match l.sizing {
+                        CopySizing::Fixed(n) => format!("fixed {n}"),
+                        CopySizing::ProportionalBps(bps) => format!("proportional {bps} bps"),
+                    },
+                    l.max_trade,
+                    l.daily_cap,
+                    if l.mirror_sells { "yes" } else { "no" }
+                ),
+            ));
+        }
         out.extend(crate::count_by_name(self.skips.iter().map(|(_, s)| s)));
         out
     }
@@ -518,6 +537,22 @@ mod tests {
 
     fn view(slot: u64) -> FakeView {
         FakeView::new(slot).with_pool(pool_facts(MINT, WSOL))
+    }
+
+    #[test]
+    fn diagnostics_show_each_leaders_sizing_caps_and_mirroring() {
+        let c = CopyTrader::new(config());
+        let d: std::collections::BTreeMap<String, String> = c.diagnostics().into_iter().collect();
+        let config = &d["leader.32323232.config"];
+        for part in [
+            "proportional 5000 bps",
+            "max_trade 400000000",
+            "daily_cap 500000000",
+            "mirror_sells yes",
+        ] {
+            assert!(config.contains(part), "{config}");
+        }
+        assert_eq!(d["leaders"], "1");
     }
 
     #[test]

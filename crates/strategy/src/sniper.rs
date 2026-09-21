@@ -470,6 +470,66 @@ impl Sniper {
         self.bought.insert(mint);
     }
 
+    /// Every filter in force, for the operator.
+    fn filter_summary(&self) -> String {
+        let c = &self.config;
+        let mut f = vec![format!("protocols {:?}", c.protocols)];
+        f.push(format!(
+            "liquidity >= {}{}",
+            c.min_liquidity,
+            c.max_liquidity
+                .map_or(String::new(), |m| format!(" and <= {m}"))
+        ));
+        if c.min_market_cap.is_some() || c.max_market_cap.is_some() {
+            f.push(format!(
+                "market cap {:?}..{:?}",
+                c.min_market_cap, c.max_market_cap
+            ));
+        }
+        if let Some(h) = c.min_holders {
+            f.push(format!("holders >= {h}"));
+        }
+        if let Some(b) = c.max_top_holders_bps {
+            f.push(format!("top-10 holders <= {b} bps of supply"));
+        }
+        if let Some(b) = c.max_creator_bps {
+            f.push(format!("creator <= {b} bps of supply"));
+        }
+        if let Some(n) = c.max_creator_prior_launches {
+            f.push(format!("creator prior launches <= {n}"));
+        }
+        if !c.creator_denylist.is_empty() {
+            f.push(format!("{} creators denied", c.creator_denylist.len()));
+        }
+        if let Some(allow) = &c.creator_allowlist {
+            f.push(format!("only {} allowed creators", allow.len()));
+        }
+        if c.require_no_mint_authority {
+            f.push("no mint authority".to_owned());
+        }
+        if c.require_no_freeze_authority {
+            f.push("no freeze authority".to_owned());
+        }
+        f.push(format!("transfer fee <= {} bps", c.max_transfer_fee_bps));
+        if !c.allow_token_2022 {
+            f.push("no Token-2022".to_owned());
+        }
+        if c.min_token_age_slots.is_some() || c.max_token_age_slots.is_some() {
+            f.push(format!(
+                "token age {:?}..{:?} slots",
+                c.min_token_age_slots, c.max_token_age_slots
+            ));
+        }
+        if let Some(n) = c.max_open_positions {
+            f.push(format!("open positions <= {n}"));
+        }
+        f.push(format!(
+            "cooldown {} slots, event age <= {}, stream lag <= {}",
+            c.cooldown_slots, c.max_event_age_slots, c.max_stream_lag_slots
+        ));
+        f.join("; ")
+    }
+
     const fn caps(&self) -> ExecutionCaps {
         ExecutionCaps {
             fee_cap: self.config.fee_cap,
@@ -554,11 +614,47 @@ impl Strategy for Sniper {
     }
 
     fn diagnostics(&self) -> Vec<(String, String)> {
-        let mut out = vec![(
-            "pending_launches".to_owned(),
-            self.pending.len().to_string(),
-        )];
+        let c = &self.config;
+        let mut out = vec![
+            (
+                "pending_launches".to_owned(),
+                self.pending.len().to_string(),
+            ),
+            (
+                "open_positions".to_owned(),
+                self.book.open_positions().to_string(),
+            ),
+            (
+                "config.spend".to_owned(),
+                format!("{} lamports per wallet, {} per day", c.spend, c.daily_spend),
+            ),
+            (
+                "config.wallets".to_owned(),
+                format!(
+                    "{:?}{}",
+                    c.wallets.iter().map(|w| w.0).collect::<Vec<_>>(),
+                    if c.multi_wallet_bundle {
+                        " (all buy in one bundle)"
+                    } else {
+                        ""
+                    }
+                ),
+            ),
+            (
+                "config.caps".to_owned(),
+                format!(
+                    "fee {} tip {} slippage {} bps",
+                    c.fee_cap.get(),
+                    c.tip_cap.get(),
+                    c.slippage_bps
+                ),
+            ),
+            ("config.filters".to_owned(), self.filter_summary()),
+        ];
         out.extend(crate::count_by_name(self.skips.iter().map(|(_, s)| s)));
+        for (i, (mint, skip)) in self.skips.iter().rev().take(5).enumerate() {
+            out.push((format!("recent_skip.{i}"), format!("{mint:?} {skip:?}")));
+        }
         out
     }
 
@@ -1027,6 +1123,32 @@ mod tests {
         );
         assert!(s.on_tick(Slot(104), &at(104)).intents.is_empty());
         assert_eq!(s.skips().last().unwrap().1, Skip::Young { age: 4 });
+    }
+
+    #[test]
+    fn diagnostics_show_the_filters_in_force_and_why_recent_launches_were_skipped() {
+        let mut c = config();
+        c.max_top_holders_bps = Some(2_500);
+        c.allow_token_2022 = false;
+        let mut s = Sniper::new(c);
+        let mut facts = pool_facts(mint(1), WSOL);
+        facts.mint_authority = true;
+        s.on_event(
+            &launch(mint(1), None, 100, 1),
+            &FakeView::new(100).with_pool(facts),
+        );
+        let d: BTreeMap<String, String> = s.diagnostics().into_iter().collect();
+        let filters = &d["config.filters"];
+        for part in [
+            "top-10 holders <= 2500 bps of supply",
+            "no Token-2022",
+            "no mint authority",
+        ] {
+            assert!(filters.contains(part), "{filters}");
+        }
+        assert!(d["recent_skip.0"].contains("MintAuthority"), "{d:?}");
+        assert_eq!(d["skip.MintAuthority"], "1");
+        assert!(d["config.spend"].starts_with("100000000 lamports per wallet"));
     }
 
     #[test]
